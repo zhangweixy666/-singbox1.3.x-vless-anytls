@@ -1,6 +1,8 @@
 <div align="center">
 
-<h1>🧊 sing-box 1.13.14 + Cloudflare Tunnel</h1>
+<a id="top"></a>
+
+<h1>🧊 sing-box + Cloudflare Tunnel</h1>
 
 <p><b>VPS 通用 sing-box 节点配置与 Cloudflare Tunnel 一键管理</b></p>
 
@@ -11,11 +13,41 @@
 [![Platform](https://img.shields.io/badge/platform-Alpine%20%7C%20Debian%20%7C%20Ubuntu%20%7C%20LXC-0078d7?style=for-the-badge)](#-系统要求)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
 
-<p><b>不用买域名 · 不用自己签证书 · 不用手写 JSON</b></p>
+**不用买域名 · 不用自己签证书 · 不用手写 JSON**
 
-[🚀 快速开始](#-快速开始)　·　[🧩 三个脚本](#-三个脚本)　·　[🔌 支持协议](#-支持协议)　·　[🌐 Tunnel 工作方式](#-cloudflare-tunnel-工作方式)　·　[❓ 常见问题](#-常见问题)
+[⚡ 30 秒上手](#-30-秒上手)　·　[🧩 三个脚本](#-三个脚本)　·　[🔌 支持协议](#-支持协议)　·　[🌐 Tunnel 工作方式](#-cloudflare-tunnel-工作方式)　·　[🔍 常用排障](#-常用排障)　·　[❓ 常见问题](#-常见问题)
 
 </div>
+
+---
+
+## ⚡ 30 秒上手
+
+### 1. 安装两个管理器
+
+```sh
+wget -qO /root/singbox-manager.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh \
+  && chmod +x /root/singbox-manager.sh
+
+wget -qO /usr/local/bin/cloudflared-manager.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/cloudflared-manager.sh \
+  && chmod +x /usr/local/bin/cloudflared-manager.sh
+```
+
+### 2. 一条命令走完 Tunnel 全流程
+
+```sh
+/usr/local/bin/cloudflared-manager.sh guided
+```
+
+`guided` 会自动完成：检查并安装固定版 cloudflared → Cloudflare 授权 → 创建/选择 Tunnel → 配置域名与回源 → 校验并原子替换 config.yml → 添加 DNS CNAME → 注册开机自启 → 启动 → 检查进程与回源 → 检查公网 WebSocket 链路。
+
+> ✅ 从零开始也能直接跑 `guided`，不需要先手动执行 `install`。
+
+### 3. 配置节点
+
+```sh
+sh /root/singbox-manager.sh
+```
 
 ---
 
@@ -33,64 +65,6 @@
 | cloudflared 偷偷自动更新，版本漂移 | 固定 `2026.10.1` + 官方 SHA-256 校验 + 关闭自动更新 |
 
 > 💡 **三个脚本各司其职**：`singbox-manager.sh` 管节点，`cloudflared-manager.sh` 管隧道，`cloudflared-reset-all.sh` 负责推倒重来。
-
----
-
-## 🚀 快速开始
-
-### 1. 安装 sing-box 管理器
-
-```sh
-wget -qO /root/singbox-manager.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh
-```
-
-```sh
-chmod +x /root/singbox-manager.sh
-```
-
-```sh
-sh /root/singbox-manager.sh
-```
-
-### 2. 安装 Cloudflare Tunnel 管理器
-
-```sh
-wget -qO /usr/local/bin/cloudflared-manager.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/cloudflared-manager.sh && test -s /usr/local/bin/cloudflared-manager.sh
-```
-
-```sh
-chmod +x /usr/local/bin/cloudflared-manager.sh
-```
-
-### 3. 一条命令走完 Tunnel 全流程
-
-```sh
-/usr/local/bin/cloudflared-manager.sh guided
-```
-
-`guided` 会自动完成：检查并安装固定版 cloudflared → Cloudflare 授权 → 创建/选择 Tunnel → 配置域名与回源 → 校验并原子替换 config.yml → 添加 DNS CNAME → 注册开机自启 → 启动 → 检查进程与回源 → 检查公网 WebSocket 链路。
-
-> ✅ 从零开始也能直接跑 `guided`，不需要先手动执行 `install`。
-
----
-
-## 📖 目录
-
-- [🎯 这个项目解决什么](#-这个项目解决什么)
-- [🚀 快速开始](#-快速开始)
-- [🧩 三个脚本](#-三个脚本)
-- [🔌 支持协议](#-支持协议)
-- [🧰 sing-box 管理](#-sing-box-管理)
-- [🌐 Cloudflare Tunnel 工作方式](#-cloudflare-tunnel-工作方式)
-- [🖥 Tunnel 菜单](#-tunnel-菜单)
-- [🔧 常用命令](#-常用命令)
-- [📁 主要文件与目录](#-主要文件与目录)
-- [🧹 从头开始：重新登录](#-从头开始重新登录)
-- [🧩 系统要求](#-系统要求)
-- [🔍 常用排障](#-常用排障)
-- [❓ 常见问题](#-常见问题)
-- [⚠️ 注意事项](#-注意事项)
-- [📄 许可](#-许可)
 
 ---
 
@@ -155,15 +129,9 @@ singbox-manager vless-ws
 ### 检查与重启
 
 ```sh
-sing-box check -c /etc/sing-box/config.json
-```
-
-```sh
-singbox-status
-```
-
-```sh
-singbox-restart
+sing-box check -c /etc/sing-box/config.json   # 校验配置
+singbox-status                               # 服务状态
+singbox-restart                              # 重启
 ```
 
 > 📌 填写节点地址时**必须用公网 IP 或域名**。`127.0.0.1` / `127.0.1.1` / `localhost` 只能本机访问，外部客户端连不上 —— 脚本会自动检测并避免生成回环地址链接。
@@ -282,15 +250,9 @@ Linux arm64 SHA-256: 2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a2380
 需要重新登录并创建新的 Tunnel 时：
 
 ```sh
-wget -qO /tmp/cloudflared-reset-all.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/cloudflared-reset-all.sh
-```
-
-```sh
-chmod +x /tmp/cloudflared-reset-all.sh
-```
-
-```sh
-/tmp/cloudflared-reset-all.sh
+wget -qO /tmp/cloudflared-reset-all.sh https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/cloudflared-reset-all.sh \
+  && chmod +x /tmp/cloudflared-reset-all.sh \
+  && /tmp/cloudflared-reset-all.sh
 ```
 
 交互确认需输入 `RESET-LOCAL-CLOUDFLARED`。跳过确认：
@@ -316,34 +278,14 @@ chmod +x /tmp/cloudflared-reset-all.sh
 
 ---
 
-## 🧩 系统要求
-
-| 项目 | 要求 |
-|:---|:---|
-| 系统 | Alpine Linux、Debian / Ubuntu，以及常见 LXC / 容器环境 |
-| init | OpenRC（Alpine）或 systemd（Debian/Ubuntu） |
-| 权限 | root |
-| 架构 | x86_64 / aarch64 / armv7 / i386（cloudflared 按架构匹配 SHA-256） |
-| 依赖 | `wget` 或 `curl`、`tar`、`jq`（部分功能）、`openssl`（自签证书） |
-
----
-
 ## 🔍 常用排障
 
-**看进程**
+**看进程 / 服务状态**
 
 ```sh
 pgrep -af cloudflared
-```
-
-**看服务状态**
-
-```sh
-rc-service cloudflared status
-```
-
-```sh
-systemctl status cloudflared
+rc-service cloudflared status     # OpenRC
+systemctl status cloudflared      # systemd
 ```
 
 **看日志**
@@ -366,17 +308,38 @@ curl -ki https://your-hostname.example.com/ws
 
 > 📌 对 WebSocket 路径发普通 HTTP 请求返回 `400` **不一定**是故障。只要请求已到达 sing-box 的 WS 监听，`400` 通常说明「公网 → 本地回源」这一段是通的。
 
-**校验 Tunnel 配置**
+**校验 Tunnel 配置 / 查 CNAME**
 
 ```sh
 /usr/local/bin/cloudflared --config /root/.cloudflared/config.yml tunnel ingress validate
-```
-
-**查 DNS CNAME**
-
-```sh
 dig +short CNAME your-hostname.example.com
 ```
+
+---
+
+## 🧩 系统要求
+
+| 项目 | 要求 |
+|:---|:---|
+| 系统 | Alpine Linux、Debian / Ubuntu，以及常见 LXC / 容器环境 |
+| init | OpenRC（Alpine）或 systemd（Debian/Ubuntu） |
+| 权限 | root |
+| 架构 | x86_64 / aarch64 / armv7 / i386（cloudflared 按架构匹配 SHA-256） |
+| 依赖 | `wget` 或 `curl`、`tar`、`jq`（部分功能）、`openssl`（自签证书） |
+
+---
+
+## ⚠ 注意事项
+
+- 所有脚本需要 **root** 权限
+- Cloudflare 登录授权需要在**浏览器**中完成
+- DNS 路由创建要求域名已托管在目标 Cloudflare Zone
+- 删除 DNS 记录需要具有 **Zone DNS 编辑权限**的 API Token
+- **不要**把 Tunnel JSON 凭据、`cert.pem` 或 API Token 提交到 GitHub
+- Cloudflare Tunnel **不替代** sing-box 本地监听，必须先确认本地端口与 WS 路径正确
+- 重置节点随机参数后，客户端旧链接会失效，请以脚本输出的新链接为准
+- 生产环境操作前建议创建 VPS / LXC 快照
+- 请只在自己拥有或获授权管理的服务器和 Cloudflare Zone 上使用
 
 ---
 
@@ -408,7 +371,7 @@ dig +short CNAME your-hostname.example.com
 </details>
 
 <details>
-<summary><b>`guided` 跑完提示「本地回源未监听」，是失败了吗？</b></summary>
+<summary><b><code>guided</code> 跑完提示「本地回源未监听」，是失败了吗？</b></summary>
 
 不是失败。如果此时 sing-box 还没启动或还没配置对应节点，脚本会**完成 Tunnel 部署**并提示稍后复查回源，而不是把「本地端口没监听」误判成 Cloudflare 安装失败。
 
@@ -421,7 +384,7 @@ dig +short CNAME your-hostname.example.com
 </details>
 
 <details>
-<summary><b>`400 Bad Request` 是不是 Tunnel 坏了？</b></summary>
+<summary><b><code>400 Bad Request</code> 是不是 Tunnel 坏了？</b></summary>
 
 大概率不是。用 `curl` 直接请求 WebSocket 路径本来就会得到 `400`（缺少 Upgrade 头）。判断标准是**请求有没有到达 sing-box**，而不是状态码是不是 200。
 
@@ -447,7 +410,7 @@ dig +short CNAME your-hostname.example.com
 </details>
 
 <details>
-<summary><b>`cloudflared-reset-all.sh` 会删掉我账号里的 Tunnel 吗？</b></summary>
+<summary><b><code>cloudflared-reset-all.sh</code> 会删掉我账号里的 Tunnel 吗？</b></summary>
 
 不会。它只删除**本机**的 `cert.pem` 并重新登录。云端 Tunnel、DNS 记录、Zone 全部保留。
 
@@ -457,17 +420,13 @@ dig +short CNAME your-hostname.example.com
 
 ---
 
-## ⚠ 注意事项
+## 🔗 相关项目
 
-- 所有脚本需要 **root** 权限
-- Cloudflare 登录授权需要在**浏览器**中完成
-- DNS 路由创建要求域名已托管在目标 Cloudflare Zone
-- 删除 DNS 记录需要具有 **Zone DNS 编辑权限**的 API Token
-- **不要**把 Tunnel JSON 凭据、`cert.pem` 或 API Token 提交到 GitHub
-- Cloudflare Tunnel **不替代** sing-box 本地监听，必须先确认本地端口与 WS 路径正确
-- 重置节点随机参数后，客户端旧链接会失效，请以脚本输出的新链接为准
-- 生产环境操作前建议创建 VPS / LXC 快照
-- 请只在自己拥有或获授权管理的服务器和 Cloudflare Zone 上使用
+| 项目 | 定位 |
+|:---|:---|
+| [**suoha-plus**](https://github.com/zhangweixy666/suoha-plus) | Xray 多模式节点一键管理（Reality / Cloudflare Tunnel / ShadowQuic），本项目的轻量替代 |
+| [**warp-**](https://github.com/zhangweixy666/warp-) | Alpine 专用：warp-go + ShadowQuic + sing-box 一键部署 |
+| [**dns-setup**](https://github.com/zhangweixy666/dns-setup) | VPS DNS 自动配置，AKDNS 测速 + 六层 DHCP 防覆盖 |
 
 ---
 
@@ -477,15 +436,9 @@ GPL-3.0
 
 > ⚠️ **免责声明**：本项目仅供技术学习与研究使用。请遵守所在地法律法规及 Cloudflare 服务条款。
 
-## 🔗 相关项目
-
-- [dns-setup](https://github.com/zhangweixy666/dns-setup) —— VPS DNS 自动配置
-- [suoha-plus](https://github.com/zhangweixy666/suoha-plus) —— Xray 多模式节点一键管理
-- [warp-](https://github.com/zhangweixy666/warp-) —— Alpine WARP + ShadowQuic + sing-box
-
 <div align="center">
 
-**[⬆ 回到顶部](#-sing-box-11314--cloudflare-tunnel)**
+**[⬆ 回到顶部](#top)**
 
 Made with 🧊 by [zhangweixy666](https://github.com/zhangweixy666)
 
