@@ -12,7 +12,7 @@ CLOUDFLARED_SHA256_ARM64=2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a
 CLOUDFLARED_SHA256_ARMHF=c047e24af9ed956b55d514e3a0e2d8020e9c6d0629c4731c8ec08bd79a29a050
 
 CF_BIN=${CF_BIN:-/usr/local/bin/cloudflared}
-CF_DIR=${CF_DIR:-${HOME:-/root}/.cloudflared}
+CF_DIR=${CF_DIR:-/root/.cloudflared}
 
 red(){ printf '\033[31m[错误]\033[0m %s\n' "$*"; }
 yellow(){ printf '\033[33m[警告]\033[0m %s\n' "$*"; }

@@ -312,6 +312,8 @@ restore_latest_cert(){
   [ -n "$old" ] || return 1
   cp -p "$old" "$CF_DIR/cert.pem" 2>/dev/null || return 1
   chmod 600 "$CF_DIR/cert.pem"
+  find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -delete 2>/dev/null || true
+  return 0
 }
 
 login_cf(){
@@ -339,6 +341,7 @@ login_cf(){
     return 1
   fi
   chmod 600 "$CF_DIR/cert.pem"
+  find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -delete 2>/dev/null || true
   green 'Cloudflare 授权成功'
 }
 
@@ -430,6 +433,11 @@ select_tunnel(){
   green "已选择 Tunnel: $CF_TUNNEL_ID ($CF_TUNNEL_NAME)"
 }
 
+verify_tunnel_exists(){
+  require_bin || return 1
+  "$CF_BIN" --no-autoupdate tunnel info "$CF_TUNNEL_ID" >/dev/null 2>&1
+}
+
 credential_matches_tunnel(){
   [ -s "$CF_CREDENTIALS" ] || return 1
   python3 - "$CF_CREDENTIALS" "$CF_TUNNEL_ID" <<'PY'
@@ -484,7 +492,7 @@ configure_ingress(){
   CF_ZONE=$(printf '%s' "$CF_ZONE" | tr '[:upper:]' '[:lower:]')
   valid_dns_name "$CF_ZONE" || { red 'Zone 格式无效'; return 1; }
 
-  ask CF_HOSTNAME "公网域名 [$CF_ZONE]: " "${CF_HOSTNAME:-cf-test.$CF_ZONE}"
+  ask CF_HOSTNAME "公网域名 [cf-test.$CF_ZONE]: " "${CF_HOSTNAME:-cf-test.$CF_ZONE}"
   CF_HOSTNAME=$(printf '%s' "$CF_HOSTNAME" | tr '[:upper:]' '[:lower:]')
   valid_dns_name "$CF_HOSTNAME" || { red '公网域名格式无效'; return 1; }
   host_in_zone "$CF_HOSTNAME" "$CF_ZONE" || { red '公网域名不属于当前 Zone'; return 1; }
@@ -619,6 +627,13 @@ route_add(){
   load_env
   state_ready || { red '当前 Tunnel、凭据和 config.yml 不一致，请先完成 configure'; return 1; }
   host_in_zone "$CF_HOSTNAME" "$CF_ZONE" || { red '域名不属于当前 Zone'; return 1; }
+  yellow '注意: --overwrite-dns 会覆盖同名已有 DNS 记录（如存在）'
+  printf '确认写入 DNS 路由 %s -> Tunnel %s? [y/N]: ' "$CF_HOSTNAME" "$CF_TUNNEL_ID"
+  read_line dns_ans || dns_ans=
+  case "$dns_ans" in
+    y|Y) ;;
+    *) yellow '已取消'; return 1;;
+  esac
   if ! "$CF_BIN" --no-autoupdate tunnel route dns --overwrite-dns "$CF_TUNNEL_ID" "$CF_HOSTNAME"; then
     red 'DNS 路由创建失败'
     return 1
@@ -995,11 +1010,21 @@ delete_tunnel(){
   read_line answer || answer=
   [ "$answer" = DELETE-TUNNEL ] || { yellow '已取消'; return 1; }
   stop_service_only
+  case "$(service_mode)" in
+    openrc) rc-update del cloudflared default >/dev/null 2>&1 || true;;
+    systemd) systemctl disable cloudflared >/dev/null 2>&1 || true;;
+  esac
   "$CF_BIN" --no-autoupdate tunnel cleanup "$CF_TUNNEL_ID" >/dev/null 2>&1 || true
   if ! "$CF_BIN" --no-autoupdate tunnel delete "$CF_TUNNEL_ID"; then
     red 'Cloudflare Tunnel 删除失败，本地配置和凭据保留'
     return 1
   fi
+  printf '同时删除 %s 指向该 Tunnel 的 CNAME 记录? [y/N]: ' "$CF_HOSTNAME"
+  read_line del_dns || del_dns=
+  case "$del_dns" in
+    y|Y) route_delete || yellow 'DNS 记录删除失败，可稍后手动执行 dns-delete';;
+    *) yellow '已保留 DNS 记录';;
+  esac
   rm -f "$CF_CREDENTIALS" "$CF_CONFIG"
   CF_TUNNEL_ID=
   CF_TUNNEL_NAME=
@@ -1045,22 +1070,22 @@ interactive_menu(){
     printf '%s' '请选择 [0-18]: '
     if ! read_line choice; then printf '\n'; return 0; fi
     case "$choice" in
-      1) install_cloudflared;;
-      2) login_cf;;
-      3) list_tunnels;;
-      4) create_tunnel;;
-      5) select_tunnel;;
-      6) configure_ingress;;
-      7) validate_ingress;;
-      8) route_add;;
-      9) route_delete;;
-      10) start_tunnel;;
-      11) stop_tunnel;;
-      12) stop_tunnel; sleep 1; start_tunnel;;
-      13) status_tunnel;;
-      14) check_origin;;
-      15) check_public;;
-      16) delete_tunnel;;
+      1) install_cloudflared || true;;
+      2) login_cf || true;;
+      3) list_tunnels || true;;
+      4) create_tunnel || true;;
+      5) select_tunnel || true;;
+      6) configure_ingress || true;;
+      7) validate_ingress || true;;
+      8) route_add || true;;
+      9) route_delete || true;;
+      10) start_tunnel || true;;
+      11) stop_tunnel || true;;
+      12) stop_tunnel || true; sleep 1; start_tunnel || true;;
+      13) status_tunnel || true;;
+      14) check_origin || true;;
+      15) check_public || true;;
+      16) delete_tunnel || true;;
       17) [ -f "$CF_LOG" ] && tail -n 100 "$CF_LOG" || yellow '日志文件不存在';;
       18) commands;;
       0|q|Q) printf '%s\n' '���退出 Cloudflare Tunnel 管理菜单'; return 0;;
@@ -1104,7 +1129,7 @@ guided(){
   fi
 
   load_env
-  if valid_id "$CF_TUNNEL_ID" && [ -s "$CF_CREDENTIALS" ] && credential_matches_tunnel; then
+  if valid_id "$CF_TUNNEL_ID" && [ -s "$CF_CREDENTIALS" ] && credential_matches_tunnel && verify_tunnel_exists; then
     printf '检测到现有 Tunnel [%s]，是否复用？[Y/n]: ' "$CF_TUNNEL_NAME"
     read_line reuse || reuse=
     case "$reuse" in
@@ -1142,7 +1167,10 @@ guided(){
   route_add || return 1
   start_tunnel || return 1
   if [ "$origin_ready" = 1 ]; then
-    check_public || return 1
+    if ! check_public; then
+      yellow '公网 WebSocket 检查未通过（可能是 CNAME 刚写入尚未生效）'
+      yellow "可稍后手动复查: $0 public"
+    fi
   else
     yellow '由于本地回源尚未就绪，已跳过公网 WebSocket 检查'
   fi

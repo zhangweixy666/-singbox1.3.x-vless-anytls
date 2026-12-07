@@ -63,6 +63,7 @@ sh /root/singbox-manager.sh
 | 改坏了 Tunnel 配置，隧道直接起不来 | Ingress 写入前临时文件 + 校验 + 原子替换，失败保留原配置 |
 | 重启后服务没了 | OpenRC / systemd 自动注册，cloudflared 崩溃 3 秒自动拉起 |
 | cloudflared 偷偷自动更新，版本漂移 | 固定 `2026.10.1` + 官方 SHA-256 校验 + 关闭自动更新 |
+| 无 TLS 的 WS 节点裸奔公网，易被扫描识别 | VLESS/VMess + WS 默认只监听 `127.0.0.1`，仅供 Tunnel 回源；确需直连设 `WS_LOCAL_ONLY=0` |
 
 > 💡 **三个脚本各司其职**：`singbox-manager.sh` 管节点，`cloudflared-manager.sh` 管隧道，`cloudflared-reset-all.sh` 负责推倒重来。
 
@@ -94,7 +95,7 @@ sh /root/singbox-manager.sh
 **证书管理**：
 
 - **自签证书** —— 本地生成，客户端需关闭证书校验或手动信任
-- **Cloudflare DNS API ACME** —— 自动签发 + 自动续期，需要域名托管在 Cloudflare
+- **Cloudflare DNS API ACME** —— 自动签发 + 自动续期，需要域名托管在 Cloudflare；API Token 模式必须提供 `CF_Account_ID` 或 `CF_Zone_ID` 之一，acme.sh 固定 3.1.7（SHA-256 校验、关闭其自动升级，续期由自带 cron 完成）
 
 菜单里还可一键**重置当前节点的随机参数**（UUID / 密码 / 路径等），旧链接会失效，以新输出为准。
 
@@ -156,6 +157,7 @@ sing-box VLESS/WS 或 VMess/WS
 
 - 公网只暴露 **HTTPS 443**，VPS 无需开放入站端口，也不需要公网 IP
 - 本地回源端口按实际监听配置，路径需与 sing-box 的 WS 路径一致
+- 无 TLS 的 WS 入站默认只监听 `127.0.0.1`（设 `WS_LOCAL_ONLY=0` 改回公网监听，不建议）
 - Tunnel 协议支持 `auto` / `quic` / `http2`；UDP 不稳时选 `http2` 走 TCP
 
 **示例配置**
@@ -206,6 +208,8 @@ Linux arm64 SHA-256: 2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a2380
   0) 退出
 ```
 
+> 📌 菜单 16 删除 Tunnel 时会同时取消开机自启，并询问是否顺带删除指向该 Tunnel 的 CNAME；菜单操作失败只会提示，不会再退出整个脚本。
+
 ---
 
 ## 🔧 常用命令
@@ -219,7 +223,7 @@ Linux arm64 SHA-256: 2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a2380
 | `cloudflared-manager.sh links` | 输出客户端参数 |
 | `cloudflared-manager.sh info` | 查看 Tunnel 详细信息 |
 | `cloudflared-manager.sh logs` | 查看 Tunnel 日志 |
-| `cloudflared-manager.sh dns-add` | 添加或覆盖 DNS 路由 |
+| `cloudflared-manager.sh dns-add` | 添加或覆盖 DNS 路由（覆盖已有记录前需确认） |
 | `cloudflared-manager.sh dns-delete` | 删除 DNS 路由 |
 | `cloudflared-manager.sh guided` | 一键完整部署 |
 
@@ -325,7 +329,7 @@ dig +short CNAME your-hostname.example.com
 | init | OpenRC（Alpine）或 systemd（Debian/Ubuntu） |
 | 权限 | root |
 | 架构 | x86_64 / aarch64 / armv7 / i386（cloudflared 按架构匹配 SHA-256） |
-| 依赖 | `wget` 或 `curl`、`tar`、`jq`（部分功能）、`openssl`（自签证书） |
+| 依赖 | `wget` 或 `curl`、`tar`、`python3`（配置生成与校验）、`openssl`（自签证书） |
 
 ---
 
@@ -338,6 +342,9 @@ dig +short CNAME your-hostname.example.com
 - **不要**把 Tunnel JSON 凭据、`cert.pem` 或 API Token 提交到 GitHub
 - Cloudflare Tunnel **不替代** sing-box 本地监听，必须先确认本地端口与 WS 路径正确
 - 重置节点随机参数后，客户端旧链接会失效，请以脚本输出的新链接为准
+- 无 TLS 的 VLESS/VMess WS 默认只监听回环地址；直接暴露公网需设 `WS_LOCAL_ONLY=0` 并自行承担风险
+- 节点菜单里只改端口/路径时，UUID 与密码保持不变；仅首次启用或「重置随机参数」才会更换凭据
+- `sing-box apply` 失败会自动回滚上一份可用配置；下载的二进制均经 SHA-256 校验
 - 生产环境操作前建议创建 VPS / LXC 快照
 - 请只在自己拥有或获授权管理的服务器和 Cloudflare Zone 上使用
 
@@ -380,6 +387,13 @@ dig +short CNAME your-hostname.example.com
 ```sh
 /usr/local/bin/cloudflared-manager.sh origin
 ```
+
+</details>
+
+<details>
+<summary><b>只改个端口，UUID 和密码会被换掉吗？</b></summary>
+
+不会。只有协议**首次启用**或菜单里的「重置当前节点随机参数」才会生成新凭据；已启用的协议再次进入配置时留空即保留当前值。
 
 </details>
 

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -eu
+umask 077
 
 VERSION="1.13.14"
 PREFIX=/usr/local/bin
@@ -18,6 +19,22 @@ SERVICE=sing-box
 SERVICE_FILE="/etc/init.d/$SERVICE"
 ACME="/root/.acme.sh/acme.sh"
 CF_ENV="/root/.config/singbox/cloudflare.env"
+# 无 TLS 的 VLESS-WS / VMess-WS 默认只监听 127.0.0.1，仅供 Cloudflare Tunnel 回源。
+# 要直接暴露公网时设 WS_LOCAL_ONLY=0（不建议：VLESS 无 TLS 明文可识别，VMess 可被回放检测）。
+WS_LOCAL_ONLY=${WS_LOCAL_ONLY:-1}
+# acme.sh 固定版本（升级需人工改这两个值；ACME_SHA256 为源码归档 sha256）
+ACME_VER=3.1.7
+ACME_SHA256=1b674f31aab8844e0ed770d4a5907a777d259f58b476c5f9334cc846832081e7
+# 下载超时（秒）
+DL_CONNECT_TIMEOUT=10
+DL_MAX_TIME=300
+# SagerNet/sing-box v1.13.14 官方 release 资产的 SHA-256
+SB_SHA256_amd64_glibc=aae9172317c61760aae3dafcde889b2e51b7ea590c40d2b3c7ccdeae14b361b6
+SB_SHA256_amd64_musl=d5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34
+SB_SHA256_arm64_glibc=08d37b2bf12145ec44307333490cecca4c917df054cd8e27a210f8d9cdbe0fd9
+SB_SHA256_arm64_musl=edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118
+SB_SHA256_armv7_glibc=1d2338a20fcc92a0df0e68787f143e30ca767496eafc19b808ffcf68f3e40e58
+SB_SHA256_armv7_musl=4d0f9fefd95734c1e9208382a3476c67b54438435e9693bf78b627a69b0ded29
 
 read_line(){
   if [ -t 0 ] || [ -t 1 ]; then
@@ -42,11 +59,13 @@ os_detect(){
 }
 arch_detect(){
   case "$(uname -m)" in
-    x86_64) ARCH=amd64 ;;
+    x86_64|amd64) ARCH=amd64 ;;
     aarch64|arm64) ARCH=arm64 ;;
-    armv7l) ARCH=armv7 ;;
+    armv7l|armv7) ARCH=armv7 ;;
     *) red "不支持架构: $(uname -m)"; exit 1 ;;
   esac
+  if [ "$MUSL" = 1 ]; then LIBC=musl; else LIBC=glibc; fi
+  eval "SB_SHA256=\$SB_SHA256_${ARCH}_${LIBC}"
 }
 packages(){
   if [ "$PM" = apk ]; then
@@ -61,15 +80,24 @@ packages(){
 install_binary(){
   install -m 755 "$0" "$SCRIPT" 2>/dev/null || true
   arch_detect
-  if [ "$MUSL" = 1 ]; then suffix=-musl; else suffix=; fi
+  if [ "$MUSL" = 1 ]; then suffix=-musl; else suffix=-glibc; fi
   url="https://github.com/SagerNet/sing-box/releases/download/v$VERSION/sing-box-$VERSION-linux-$ARCH$suffix.tar.gz"
   tmp=$(mktemp -d)
   trap 'rm -rf "$tmp"' EXIT INT TERM
-  curl -fL "$url" -o "$tmp/sb.tgz"
+  if ! curl -fL --connect-timeout "$DL_CONNECT_TIMEOUT" --max-time "$DL_MAX_TIME" "$url" -o "$tmp/sb.tgz"; then
+    red "sing-box 下载失败: $url"
+    exit 1
+  fi
+  actual=$(sha256sum "$tmp/sb.tgz" | awk '{print $1}')
+  if [ "$actual" != "$SB_SHA256" ]; then
+    red "sing-box SHA-256 校验失败: 期望 $SB_SHA256，实际 $actual"
+    exit 1
+  fi
   tar -xzf "$tmp/sb.tgz" -C "$tmp"
   file=$(find "$tmp" -type f -name sing-box | head -n1)
   [ -n "$file" ] || { red '未找到 sing-box 二进制'; exit 1; }
   install -m 755 "$file" "$BIN"
+  green "sing-box $VERSION 已安装（SHA-256 校验通过）"
   # 注意：不要对 sing-box 目录创建软链，保持二进制为可执行文件
   ln -sf "$SCRIPT" "$PREFIX/singbox"
   ln -sf "$SCRIPT" "$PREFIX/sb"
@@ -79,7 +107,10 @@ install_binary(){
 }
 ensure_binary(){ [ -x "$BIN" ] || install_binary; }
 
-uuid(){ cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 16; }
+uuid(){
+  cat /proc/sys/kernel/random/uuid 2>/dev/null \
+    || openssl rand -hex 16 | sed 's/^\(........\)\(....\)\(....\)\(....\)\(.*\)$/\1-\2-\3-\4-\5/'
+}
 password(){ tr -dc 'A-Za-z0-9' </dev/urandom | head -c 32; }
 shortid(){ openssl rand -hex 8; }
 path_norm(){ case "$1" in /*) printf '%s' "$1";; *) printf '/%s' "$1";; esac; }
@@ -88,34 +119,60 @@ port_check(){
   case "$1" in ''|*[!0-9]*) red "端口无效: $1"; return 1;; esac
   [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || { red "端口范围无效: $1"; return 1; }
 }
+port_conflict(){
+  # 第 1 个参数是待检查的端口，其余参数是其他已启用节点占用的端口。
+  p=$1
+  shift
+  for other in "$@"; do
+    if [ "$p" = "$other" ]; then
+      red "端口 $p 与其他已启用节点重复，请换一个"
+      return 1
+    fi
+  done
+  return 0
+}
+# 列出「除 $1 以外」已启用节点的端口
+other_ports(){
+  case "${1:-}" in
+    ANYTLS) [ "$TUIC" = 1 ] && printf '%s\n' "$TUIC_PORT"; [ "$HY2" = 1 ] && printf '%s\n' "$HY2_PORT"; [ "$VLESS_WS" = 1 ] && printf '%s\n' "$VLESS_WS_PORT"; [ "$VMESS_WS" = 1 ] && printf '%s\n' "$VMESS_WS_PORT"; [ "$REALITY" = 1 ] && printf '%s\n' "$REALITY_PORT" ;;
+    TUIC) [ "$ANYTLS" = 1 ] && printf '%s\n' "$ANYTLS_PORT"; [ "$HY2" = 1 ] && printf '%s\n' "$HY2_PORT"; [ "$VLESS_WS" = 1 ] && printf '%s\n' "$VLESS_WS_PORT"; [ "$VMESS_WS" = 1 ] && printf '%s\n' "$VMESS_WS_PORT"; [ "$REALITY" = 1 ] && printf '%s\n' "$REALITY_PORT" ;;
+    HY2) [ "$ANYTLS" = 1 ] && printf '%s\n' "$ANYTLS_PORT"; [ "$TUIC" = 1 ] && printf '%s\n' "$TUIC_PORT"; [ "$VLESS_WS" = 1 ] && printf '%s\n' "$VLESS_WS_PORT"; [ "$VMESS_WS" = 1 ] && printf '%s\n' "$VMESS_WS_PORT"; [ "$REALITY" = 1 ] && printf '%s\n' "$REALITY_PORT" ;;
+    VLESS_WS) [ "$ANYTLS" = 1 ] && printf '%s\n' "$ANYTLS_PORT"; [ "$TUIC" = 1 ] && printf '%s\n' "$TUIC_PORT"; [ "$HY2" = 1 ] && printf '%s\n' "$HY2_PORT"; [ "$VMESS_WS" = 1 ] && printf '%s\n' "$VMESS_WS_PORT"; [ "$REALITY" = 1 ] && printf '%s\n' "$REALITY_PORT" ;;
+    VMESS_WS) [ "$ANYTLS" = 1 ] && printf '%s\n' "$ANYTLS_PORT"; [ "$TUIC" = 1 ] && printf '%s\n' "$TUIC_PORT"; [ "$HY2" = 1 ] && printf '%s\n' "$HY2_PORT"; [ "$VLESS_WS" = 1 ] && printf '%s\n' "$VLESS_WS_PORT"; [ "$REALITY" = 1 ] && printf '%s\n' "$REALITY_PORT" ;;
+    REALITY) [ "$ANYTLS" = 1 ] && printf '%s\n' "$ANYTLS_PORT"; [ "$TUIC" = 1 ] && printf '%s\n' "$TUIC_PORT"; [ "$HY2" = 1 ] && printf '%s\n' "$HY2_PORT"; [ "$VLESS_WS" = 1 ] && printf '%s\n' "$VLESS_WS_PORT"; [ "$VMESS_WS" = 1 ] && printf '%s\n' "$VMESS_WS_PORT" ;;
+  esac
+  return 0
+}
 detect_server(){
   # 优先查询公网出口 IP，失败时回退默认路由源地址 / hostname -i，均不可用则返回失败
+  # 注意：回退分支在 NAT 机器上可能拿到内网地址，调用方会提示用户确认。
   _ip=$(curl -4 -fsS --max-time 3 https://api.ipify.org 2>/dev/null)
   [ -n "$_ip" ] || _ip=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([^ ][^ ]*\).*/\1/p' | head -n1)
   [ -n "$_ip" ] || _ip=$(hostname -i 2>/dev/null | awk '{print $1}')
-  case "$_ip" in ''|127.*|::1|YOUR_SERVER_IP) return 1 ;; esac
+  case "$_ip" in ''|127.*|::1|YOUR_SERVER_IP|10.*|192.168.*|169.254.*) return 1 ;; esac
   printf '%s\n' "$_ip"
 }
 
-ensure_randoms(){
-  [ -n "$ANYTLS_PASSWORD" ] || ANYTLS_PASSWORD=$(password)
-  [ -n "$TUIC_UUID" ] || TUIC_UUID=$(uuid)
-  [ -n "$TUIC_PASSWORD" ] || TUIC_PASSWORD=$(password)
-  [ -n "$HY2_PASSWORD" ] || HY2_PASSWORD=$(password)
-  [ -n "$VLESS_WS_UUID" ] || VLESS_WS_UUID=$(uuid)
-  [ -n "$VMESS_WS_UUID" ] || VMESS_WS_UUID=$(uuid)
-  [ -n "$REALITY_UUID" ] || REALITY_UUID=$(uuid)
-  [ -n "$REALITY_SHORT_ID" ] || REALITY_SHORT_ID=$(shortid)
-}
-reset_protocol_defaults(){
+# 仅在该协议「首次启用」时补齐随机参数；已启用过的协议保留原 UUID/密码，避免只改端口就换密码。
+init_protocol_randoms(){
   case "${1:-}" in
-    anytls) ANYTLS_PASSWORD=$(password) ;;
-    tuic) TUIC_UUID=$(uuid); TUIC_PASSWORD=$(password) ;;
-    hy2) HY2_PASSWORD=$(password) ;;
-    vless_ws) VLESS_WS_UUID=$(uuid) ;;
-    vmess_ws) VMESS_WS_UUID=$(uuid) ;;
-    reality) REALITY_UUID=$(uuid); REALITY_SHORT_ID=$(shortid) ;;
+    anytls) [ -n "$ANYTLS_PASSWORD" ] || ANYTLS_PASSWORD=$(password) ;;
+    tuic) [ -n "$TUIC_UUID" ] || TUIC_UUID=$(uuid); [ -n "$TUIC_PASSWORD" ] || TUIC_PASSWORD=$(password) ;;
+    hy2) [ -n "$HY2_PASSWORD" ] || HY2_PASSWORD=$(password) ;;
+    vless_ws) [ -n "$VLESS_WS_UUID" ] || VLESS_WS_UUID=$(uuid) ;;
+    vmess_ws) [ -n "$VMESS_WS_UUID" ] || VMESS_WS_UUID=$(uuid) ;;
+    reality) [ -n "$REALITY_UUID" ] || REALITY_UUID=$(uuid); [ -n "$REALITY_SHORT_ID" ] || REALITY_SHORT_ID=$(shortid) ;;
   esac
+}
+# apply_config 用：为所有「已启用」协议补齐缺失的随机参数（不动已有值）
+ensure_randoms(){
+  [ "$ANYTLS" = 1 ] && init_protocol_randoms anytls
+  [ "$TUIC" = 1 ] && init_protocol_randoms tuic
+  [ "$HY2" = 1 ] && init_protocol_randoms hy2
+  [ "$VLESS_WS" = 1 ] && init_protocol_randoms vless_ws
+  [ "$VMESS_WS" = 1 ] && init_protocol_randoms vmess_ws
+  [ "$REALITY" = 1 ] && init_protocol_randoms reality
+  return 0
 }
 
 defaults(){
@@ -152,9 +209,9 @@ load(){
 }
 
 save(){
-  umask 077
   mkdir -p "$CFG_DIR"
-  cat > "$PARAMS" <<EOF
+  tmp="$PARAMS.tmp.$$"
+  cat > "$tmp" <<EOF
 ANYTLS=$ANYTLS
 ANYTLS_PORT=$ANYTLS_PORT
 ANYTLS_NAME=$ANYTLS_NAME
@@ -184,22 +241,33 @@ DOMAIN=$DOMAIN
 NODE=$NODE
 CERT_MODE=$CERT_MODE
 EOF
-  chmod 600 "$PARAMS"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$PARAMS"
 }
 
 cert_self(){
   mkdir -p "$CERT_DIR"
-  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout "$KEY" -out "$CERT" -subj "/CN=${DOMAIN:-sing-box}" >/dev/null 2>&1
-  chmod 600 "$KEY"; chmod 644 "$CERT"
+  if ! openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -keyout "$KEY.tmp" -out "$CERT.tmp" -subj "/CN=${DOMAIN:-${SERVER:-sing-box}}" >/dev/null 2>&1; then
+    rm -f "$KEY.tmp" "$CERT.tmp"
+    red '自签证书生成失败'
+    return 1
+  fi
+  chmod 600 "$KEY.tmp"; chmod 644 "$CERT.tmp"
+  mv -f "$KEY.tmp" "$KEY"; mv -f "$CERT.tmp" "$CERT"
   CERT_MODE=self
   green "自签证书已生成: $CERT"
 }
 load_cf_token(){
   CF_Token=
+  CF_Account_ID=
+  CF_Zone_ID=
   [ -r "$CF_ENV" ] || return 0
-  while IFS='=' read -r key rest || [ -n "$key" ]; do
-    case "$key" in
-      CF_Token) CF_Token=${rest#*=};;
+  while IFS= read -r l || [ -n "$l" ]; do
+    case "$l" in ''|'#'*) continue;; esac
+    case "$l" in
+      CF_Token=*) CF_Token=${l#CF_Token=};;
+      CF_Account_ID=*) CF_Account_ID=${l#CF_Account_ID=};;
+      CF_Zone_ID=*) CF_Zone_ID=${l#CF_Zone_ID=};;
     esac
   done < "$CF_ENV"
 }
@@ -217,31 +285,49 @@ save_cf_token(){
   mkdir -p "$(dirname "$CF_ENV")"
   umask 077
   tmp="$CF_ENV.tmp.$$"
-  printf 'CF_Token=%s\n' "$CF_Token" > "$tmp"
+  {
+    printf 'CF_Token=%s\n' "$CF_Token"
+    [ -n "${CF_Account_ID:-}" ] && printf 'CF_Account_ID=%s\n' "$CF_Account_ID"
+    [ -n "${CF_Zone_ID:-}" ] && printf 'CF_Zone_ID=%s\n' "$CF_Zone_ID"
+  } > "$tmp"
   chmod 600 "$tmp"
   mv -f "$tmp" "$CF_ENV"
 }
 cert_acme(){
   if [ ! -x "$ACME" ]; then
-    tmp_acme=$(mktemp)
-    if ! curl --fail --silent --show-error --location --connect-timeout 5 --max-time 120 \
-        https://get.acme.sh -o "$tmp_acme"; then
-      rm -f "$tmp_acme"
-      red 'acme.sh 安装脚本下载失败'
+    # 从固定 tag 的源码归档安装，并校验 SHA-256；不再 curl | sh 执行远端脚本。
+    tmp_acme=$(mktemp -d)
+    acme_tgz="$tmp_acme/acme.tar.gz"
+    acme_url="https://github.com/acmesh-official/acme.sh/archive/refs/tags/$ACME_VER.tar.gz"
+    if ! curl --fail --silent --show-error --location --proto '=https' --connect-timeout 5 --max-time 180 \
+        "$acme_url" -o "$acme_tgz"; then
+      rm -rf "$tmp_acme"
+      red "acme.sh $ACME_VER 下载失败: $acme_url"
       return 1
     fi
-    if ! grep -q 'acme.sh' "$tmp_acme"; then
-      rm -f "$tmp_acme"
-      red 'acme.sh 安装脚本内容校验失败'
+    actual_acme=$(sha256sum "$acme_tgz" | awk '{print $1}')
+    if [ "$actual_acme" != "$ACME_SHA256" ]; then
+      rm -rf "$tmp_acme"
+      red "acme.sh SHA-256 校验失败: 期望 $ACME_SHA256，实际 $actual_acme"
       return 1
     fi
-    if ! sh "$tmp_acme"; then
-      rm -f "$tmp_acme"
+    tar -xzf "$acme_tgz" -C "$tmp_acme"
+    # 不传 --no-cron：由 acme.sh 安装续期任务；--no-profile 不改 root 的 shell 配置。
+    if ! sh "$tmp_acme/acme.sh-$ACME_VER/acme.sh" --install --no-profile; then
+      rm -rf "$tmp_acme"
       red 'acme.sh 安装失败'
       return 1
     fi
-    rm -f "$tmp_acme"
+    rm -rf "$tmp_acme"
     [ -x "$ACME" ] || { red "acme.sh 安装后未找到: $ACME"; return 1; }
+  fi
+  # 固定版本：关闭 acme.sh 自动升级（升级需人工改 ACME_VER/ACME_SHA256 后重跑）
+  if [ -f /root/.acme.sh/account.conf ]; then
+    if grep -q '^AUTO_UPGRADE=' /root/.acme.sh/account.conf; then
+      sed -i "s/^AUTO_UPGRADE=.*/AUTO_UPGRADE=\"0\"/" /root/.acme.sh/account.conf
+    else
+      printf "AUTO_UPGRADE=\"0\"\n" >> /root/.acme.sh/account.conf
+    fi
   fi
   load_cf_token
   if [ -n "${CF_Token:-}" ]; then
@@ -256,15 +342,35 @@ cert_acme(){
     [ -n "$CF_Token" ] || { red 'API Token 不能为空'; return 1; }
     save_cf_token
   fi
-  export CF_Token
+  # dns_cf 用 API Token 时需要 CF_Account_ID 或 CF_Zone_ID 之一才能定位 zone（官方 wiki）。
+  printf 'Cloudflare Account ID [%s]（留空则用已保存值）: ' "${CF_Account_ID:-无}"
+  read_line cf_aid || cf_aid=
+  [ -n "$cf_aid" ] && CF_Account_ID=$cf_aid
+  printf 'Cloudflare Zone ID [%s]（可选，单域名时填它即可）: ' "${CF_Zone_ID:-无}"
+  read_line cf_zid || cf_zid=
+  [ -n "$cf_zid" ] && CF_Zone_ID=$cf_zid
+  if [ -z "$CF_Account_ID" ] && [ -z "$CF_Zone_ID" ]; then
+    red '必须提供 CF_Account_ID 或 CF_Zone_ID 之一，否则 dns_cf 无法定位域名'
+    save_cf_token
+    return 1
+  fi
+  save_cf_token
+  export CF_Token CF_Account_ID CF_Zone_ID
   "$ACME" --set-default-ca --server letsencrypt
   printf '证书域名: '; read_line DOMAIN
   [ -n "$DOMAIN" ] || { red '域名不能为空'; return 1; }
   mkdir -p "$CERT_DIR"
-  "$ACME" --issue --dns dns_cf -d "$DOMAIN"
-  "$ACME" --install-cert -d "$DOMAIN" --key-file "$KEY" --fullchain-file "$CERT" --reloadcmd "$SCRIPT restart >/dev/null 2>&1 || true"
+  if ! "$ACME" --issue --dns dns_cf -d "$DOMAIN"; then
+    red '证书签发失败，未部署任何文件'
+    return 1
+  fi
+  if ! "$ACME" --install-cert -d "$DOMAIN" --key-file "$KEY" --fullchain-file "$CERT" --reloadcmd "$SCRIPT restart >/dev/null 2>&1 || true"; then
+    red '证书部署失败'
+    return 1
+  fi
   chmod 600 "$KEY"; chmod 644 "$CERT"
   CERT_MODE=acme
+  DOMAIN=$DOMAIN
   save
   cron_enable
   green "证书已部署: $CERT"
@@ -277,7 +383,21 @@ cert_info(){
   line
   if cert_exists; then openssl x509 -in "$CERT" -noout -subject -issuer -serial -dates 2>/dev/null || true; printf '证书: %s\n私钥: %s\n模式: %s\n' "$CERT" "$KEY" "$CERT_MODE"; else yellow '当前没有证书'; fi
 }
-cert_delete(){ cert_info; printf '确认删除证书和私钥? [y/N]: '; read_line a; case "$a" in y|Y) rm -f "$CERT" "$KEY"; CERT_MODE=none; save; green '证书已删除' ;; *) yellow '已取消' ;; esac; }
+cert_delete(){
+  cert_info
+  load
+  if [ "$ANYTLS$TUIC$HY2" != 000 ]; then
+    red 'AnyTLS / TUIC / Hysteria2 正在使用该证书，请先关闭这些节点再删除证书'
+    return 1
+  fi
+  printf '确认删除证书和私钥? [y/N]: '
+  read_line a || a=
+  case "$a" in
+    y|Y) rm -f "$CERT" "$KEY"; CERT_MODE=none; save; green '证书已删除' ;;
+    *) yellow '已取消' ;;
+  esac
+  return 0
+}
 require_cert(){ if ! cert_exists; then yellow '该节点需要证书，请先申请或生成证书'; cert_menu; cert_exists || { red '未配置证书'; return 1; }; fi; }
 
 reality_keys(){
@@ -305,13 +425,58 @@ ensure_common(){
   load
   ensure_binary
   if [ -z "$SERVER" ]; then
-    [ -n "$(detect_server)" ] && SERVER=$(detect_server) || SERVER=YOUR_SERVER_IP
+    if _ip=$(detect_server); then SERVER=$_ip; else SERVER=YOUR_SERVER_IP; fi
     ask_set SERVER "服务器IP/域名 [$SERVER]: " "$SERVER"
   fi
   [ -n "$NODE" ] || NODE=sing-box-node
 }
 
-apply_config(){ ensure_randoms; generate_config || return 1; service_create; service_restart; save; }
+# 服务是否在运行（OpenRC / systemd）
+service_alive(){
+  if [ "$INIT" = openrc ]; then
+    rc-service sing-box status >/dev/null 2>&1
+  else
+    [ "$(systemctl is-active sing-box 2>/dev/null || true)" = active ]
+  fi
+}
+
+# 停止服务并在全部节点关闭/删除时取消开机自启
+service_disable(){
+  if [ "$INIT" = openrc ]; then
+    rc-service sing-box stop >/dev/null 2>&1 || true
+    rc-update del sing-box default >/dev/null 2>&1 || true
+  else
+    systemctl disable sing-box >/dev/null 2>&1 || true
+    systemctl stop sing-box >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# 顺序：校验配置 → 落盘 → 重启 → 验证存活；重启失败则回滚到上一份可用配置。
+apply_config(){
+  ensure_randoms
+  generate_config || return 1
+  service_create
+  cp -p "$CFG" "$CFG.prev.$$" 2>/dev/null || true
+  cp -p "$PARAMS" "$PARAMS.prev.$$" 2>/dev/null || true
+  save
+  if ! service_restart; then
+    if [ -f "$CFG.prev.$$" ]; then
+      mv -f "$CFG.prev.$$" "$CFG"
+      [ -f "$PARAMS.prev.$$" ] && mv -f "$PARAMS.prev.$$" "$PARAMS"
+      service_restart >/dev/null 2>&1 || true
+      red '新配置启动失败，已回滚到上一份配置和参数'
+    else
+      red '新配置启动失败'
+    fi
+    return 1
+  fi
+  rm -f "$CFG.prev.$$" "$PARAMS.prev.$$"
+  if ! service_alive; then
+    red 'sing-box 重启后未在运行，请查看日志: tail -n 50 '"$LOG"
+    return 1
+  fi
+}
 
 status_nodes(){
   load
@@ -337,12 +502,12 @@ set_common(){
   green '公共参数已保存'
 }
 
-cfg_anytls(){ ensure_common || return 1; require_cert || return 1; reset_protocol_defaults anytls; ask_set ANYTLS_PORT "AnyTLS端口 [$ANYTLS_PORT]: " "$ANYTLS_PORT"; port_check "$ANYTLS_PORT" || return 1; ask_set ANYTLS_NAME "AnyTLS用户名 [$ANYTLS_NAME]: " "$ANYTLS_NAME"; ask_set ANYTLS_PASSWORD "AnyTLS密码（留空使用随机默认值） [$ANYTLS_PASSWORD]: " "$ANYTLS_PASSWORD"; ANYTLS=1; apply_config || return 1; show_one_link anytls; }
-cfg_tuic(){ ensure_common || return 1; require_cert || return 1; reset_protocol_defaults tuic; ask_set TUIC_PORT "TUIC端口 [$TUIC_PORT]: " "$TUIC_PORT"; port_check "$TUIC_PORT" || return 1; ask_set TUIC_UUID "TUIC UUID（留空使用随机默认值） [$TUIC_UUID]: " "$TUIC_UUID"; ask_set TUIC_PASSWORD "TUIC密码（留空使用随机默认值） [$TUIC_PASSWORD]: " "$TUIC_PASSWORD"; TUIC=1; apply_config || return 1; show_one_link tuic; }
-cfg_hy2(){ ensure_common || return 1; require_cert || return 1; reset_protocol_defaults hy2; ask_set HY2_PORT "Hysteria2端口 [$HY2_PORT]: " "$HY2_PORT"; port_check "$HY2_PORT" || return 1; ask_set HY2_PASSWORD "Hysteria2密码（留空使用随机默认值） [$HY2_PASSWORD]: " "$HY2_PASSWORD"; HY2=1; apply_config || return 1; show_one_link hy2; }
-cfg_vless_ws(){ ensure_common || return 1; reset_protocol_defaults vless_ws; ask_set VLESS_WS_PORT "VLESS WS端口 [$VLESS_WS_PORT]: " "$VLESS_WS_PORT"; port_check "$VLESS_WS_PORT" || return 1; ask_set VLESS_WS_UUID "VLESS WS UUID（留空使用随机默认值） [$VLESS_WS_UUID]: " "$VLESS_WS_UUID"; ask_set VLESS_WS_PATH "WS路径 [$VLESS_WS_PATH]: " "$VLESS_WS_PATH"; VLESS_WS_PATH=$(path_norm "$VLESS_WS_PATH"); VLESS_WS=1; apply_config || return 1; show_one_link vless_ws; }
-cfg_vmess_ws(){ ensure_common || return 1; reset_protocol_defaults vmess_ws; ask_set VMESS_WS_PORT "VMess WS端口 [$VMESS_WS_PORT]: " "$VMESS_WS_PORT"; port_check "$VMESS_WS_PORT" || return 1; ask_set VMESS_WS_UUID "VMess WS UUID（留空使用随机默认值） [$VMESS_WS_UUID]: " "$VMESS_WS_UUID"; ask_set VMESS_WS_PATH "VMess WS路径 [$VMESS_WS_PATH]: " "$VMESS_WS_PATH"; VMESS_WS_PATH=$(path_norm "$VMESS_WS_PATH"); VMESS_WS=1; apply_config || return 1; show_one_link vmess_ws; }
-cfg_reality(){ ensure_common || return 1; reset_protocol_defaults reality; ask_set REALITY_PORT "Reality端口 [$REALITY_PORT]: " "$REALITY_PORT"; port_check "$REALITY_PORT" || return 1; ask_set REALITY_UUID "Reality UUID（留空使用随机默认值） [$REALITY_UUID]: " "$REALITY_UUID"; ask_set REALITY_SNI "Reality SNI [$REALITY_SNI]: " "$REALITY_SNI"; reality_keys; REALITY=1; apply_config || return 1; show_one_link reality; }
+cfg_anytls(){ ensure_common || return 1; require_cert || return 1; init_protocol_randoms anytls; ask_set ANYTLS_PORT "AnyTLS端口 [$ANYTLS_PORT]: " "$ANYTLS_PORT"; port_check "$ANYTLS_PORT" || return 1; port_conflict "$ANYTLS_PORT" $(other_ports ANYTLS) || return 1; ask_set ANYTLS_NAME "AnyTLS用户名 [$ANYTLS_NAME]: " "$ANYTLS_NAME"; ask_set ANYTLS_PASSWORD "AnyTLS密码（留空保留当前值） [$ANYTLS_PASSWORD]: " "$ANYTLS_PASSWORD"; ANYTLS=1; apply_config || return 1; show_one_link anytls; }
+cfg_tuic(){ ensure_common || return 1; require_cert || return 1; init_protocol_randoms tuic; ask_set TUIC_PORT "TUIC端口 [$TUIC_PORT]: " "$TUIC_PORT"; port_check "$TUIC_PORT" || return 1; port_conflict "$TUIC_PORT" $(other_ports TUIC) || return 1; ask_set TUIC_UUID "TUIC UUID（留空保留当前值） [$TUIC_UUID]: " "$TUIC_UUID"; ask_set TUIC_PASSWORD "TUIC密码（留空保留当前值） [$TUIC_PASSWORD]: " "$TUIC_PASSWORD"; TUIC=1; apply_config || return 1; show_one_link tuic; }
+cfg_hy2(){ ensure_common || return 1; require_cert || return 1; init_protocol_randoms hy2; ask_set HY2_PORT "Hysteria2端口 [$HY2_PORT]: " "$HY2_PORT"; port_check "$HY2_PORT" || return 1; port_conflict "$HY2_PORT" $(other_ports HY2) || return 1; ask_set HY2_PASSWORD "Hysteria2密码（留空保留当前值） [$HY2_PASSWORD]: " "$HY2_PASSWORD"; HY2=1; apply_config || return 1; show_one_link hy2; }
+cfg_vless_ws(){ ensure_common || return 1; init_protocol_randoms vless_ws; ask_set VLESS_WS_PORT "VLESS WS端口 [$VLESS_WS_PORT]: " "$VLESS_WS_PORT"; port_check "$VLESS_WS_PORT" || return 1; port_conflict "$VLESS_WS_PORT" $(other_ports VLESS_WS) || return 1; ask_set VLESS_WS_UUID "VLESS WS UUID（留空保留当前值） [$VLESS_WS_UUID]: " "$VLESS_WS_UUID"; ask_set VLESS_WS_PATH "WS路径 [$VLESS_WS_PATH]: " "$VLESS_WS_PATH"; VLESS_WS_PATH=$(path_norm "$VLESS_WS_PATH"); VLESS_WS=1; apply_config || return 1; show_one_link vless_ws; }
+cfg_vmess_ws(){ ensure_common || return 1; init_protocol_randoms vmess_ws; ask_set VMESS_WS_PORT "VMess WS端口 [$VMESS_WS_PORT]: " "$VMESS_WS_PORT"; port_check "$VMESS_WS_PORT" || return 1; port_conflict "$VMESS_WS_PORT" $(other_ports VMESS_WS) || return 1; ask_set VMESS_WS_UUID "VMess WS UUID（留空保留当前值） [$VMESS_WS_UUID]: " "$VMESS_WS_UUID"; ask_set VMESS_WS_PATH "VMess WS路径 [$VMESS_WS_PATH]: " "$VMESS_WS_PATH"; VMESS_WS_PATH=$(path_norm "$VMESS_WS_PATH"); VMESS_WS=1; apply_config || return 1; show_one_link vmess_ws; }
+cfg_reality(){ ensure_common || return 1; init_protocol_randoms reality; ask_set REALITY_PORT "Reality端口 [$REALITY_PORT]: " "$REALITY_PORT"; port_check "$REALITY_PORT" || return 1; port_conflict "$REALITY_PORT" $(other_ports REALITY) || return 1; ask_set REALITY_UUID "Reality UUID（留空保留当前值） [$REALITY_UUID]: " "$REALITY_UUID"; ask_set REALITY_SNI "Reality SNI [$REALITY_SNI]: " "$REALITY_SNI"; reality_keys; REALITY=1; apply_config || return 1; show_one_link reality; }
 
 regen_random_current(){
   load
@@ -377,7 +542,7 @@ disable_node(){
   if [ "$ANYTLS$TUIC$HY2$VLESS_WS$VMESS_WS$REALITY" = 000000 ]; then
     yellow '已关闭全部节点，停止服务'
     save
-    if [ "$INIT" = openrc ]; then rc-service sing-box stop >/dev/null 2>&1 || true; else systemctl stop sing-box >/dev/null 2>&1 || true; fi
+    service_disable
     rm -f "$CFG"
     green '全部节点已关闭'
     return
@@ -390,7 +555,9 @@ generate_config(){
   TMP="$CFG.tmp.$$"
   mkdir -p "$CFG_DIR" "$LOG_DIR"
   [ "$ANYTLS$TUIC$HY2$VLESS_WS$VMESS_WS$REALITY" != 000000 ] || { red '没有启用节点'; return 1; }
-  LOG="$LOG" CERT="$CERT" KEY="$KEY" REALITY_DIR="$REALITY_DIR" \
+  ws_listen=127.0.0.1
+  [ "$WS_LOCAL_ONLY" = 0 ] && ws_listen=::
+  LOG="$LOG" CERT="$CERT" KEY="$KEY" REALITY_DIR="$REALITY_DIR" WS_LISTEN="$ws_listen" \
   ANYTLS="$ANYTLS" ANYTLS_PORT="$ANYTLS_PORT" ANYTLS_NAME="$ANYTLS_NAME" ANYTLS_PASSWORD="$ANYTLS_PASSWORD" \
   TUIC="$TUIC" TUIC_PORT="$TUIC_PORT" TUIC_UUID="$TUIC_UUID" TUIC_PASSWORD="$TUIC_PASSWORD" \
   HY2="$HY2" HY2_PORT="$HY2_PORT" HY2_PASSWORD="$HY2_PASSWORD" \
@@ -414,13 +581,13 @@ config = {
 }
 if enabled('VLESS_WS'):
     config['inbounds'].append({
-        'type': 'vless', 'tag': 'ws-in', 'listen': '::', 'listen_port': port('VLESS_WS_PORT'),
+        'type': 'vless', 'tag': 'ws-in', 'listen': env('WS_LISTEN'), 'listen_port': port('VLESS_WS_PORT'),
         'users': [{'uuid': env('VLESS_WS_UUID')}],
         'transport': {'type': 'ws', 'path': env('VLESS_WS_PATH'), 'early_data_header_name': 'Sec-WebSocket-Protocol'},
     })
 if enabled('VMESS_WS'):
     config['inbounds'].append({
-        'type': 'vmess', 'tag': 'vmess-in', 'listen': '::', 'listen_port': port('VMESS_WS_PORT'),
+        'type': 'vmess', 'tag': 'vmess-in', 'listen': env('WS_LISTEN'), 'listen_port': port('VMESS_WS_PORT'),
         'users': [{'name': 'user', 'uuid': env('VMESS_WS_UUID'), 'alterId': 0}],
         'transport': {'type': 'ws', 'path': env('VMESS_WS_PATH'), 'early_data_header_name': 'Sec-WebSocket-Protocol'},
     })
@@ -453,7 +620,11 @@ if enabled('TUIC'):
     })
 out.write_text(json.dumps(config, ensure_ascii=True, indent=2) + '\n')
 PY
-  "$BIN" check -c "$TMP"
+  if ! "$BIN" check -c "$TMP"; then
+    rm -f "$TMP"
+    red '配置校验失败，未应用（原配置保持不变）'
+    return 1
+  fi
   mv "$TMP" "$CFG"
   chmod 600 "$CFG"
   green '配置校验通过并已应用'
@@ -499,8 +670,27 @@ EOF
 }
 service_restart(){ if [ ! -f "$CFG" ]; then yellow '配置不存在'; return 1; fi; if [ "$INIT" = openrc ]; then rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start; else systemctl restart sing-box; fi; green 'sing-box 已重启'; }
 
+# 统一的链接生成：$1 为协议名，向 stdout 打印该协议的分享链接（未启用则不输出）
+make_link(){
+  case "$1" in
+    anytls) printf 'anytls://%s:%s@%s:%s/?sni=%s#%s-anytls\n' "$ANYTLS_NAME" "$ANYTLS_PASSWORD" "$(fmt_host "$host")" "$ANYTLS_PORT" "$DOMAIN" "$NODE" ;;
+    tuic) printf 'tuic://%s:%s@%s:%s?alpn=h3&congestion_control=bbr&congestion_controller=bbr&sni=%s&udp_relay_mode=native&version=5#%s-tuic\n' "$TUIC_UUID" "$TUIC_PASSWORD" "$(fmt_host "$host")" "$TUIC_PORT" "$DOMAIN" "$NODE" ;;
+    hy2) printf 'hysteria2://%s@%s:%s/?obfs=salamander&obfs-password=%s&sni=%s#%s-hy2\n' "$HY2_PASSWORD" "$(fmt_host "$host")" "$HY2_PORT" "$HY2_PASSWORD" "$DOMAIN" "$NODE" ;;
+    vless_ws) printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#%s-vless-ws\n' "$VLESS_WS_UUID" "$(fmt_host "$host")" "$VLESS_WS_PORT" "$(printf '%s' "$VLESS_WS_PATH" | sed 's#/#%2F#g')" "$NODE" ;;
+    vmess_ws) vmess_link ;;
+    reality) [ -s "$REALITY_DIR/public.key" ] && printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#%s-reality\n' "$REALITY_UUID" "$(fmt_host "$host")" "$REALITY_PORT" "$REALITY_SNI" "$(cat "$REALITY_DIR/public.key")" "$REALITY_SHORT_ID" "$NODE" ;;
+  esac
+  return 0
+}
+
+# VMess 分享链接（v2rayN 格式）：base64(JSON {v,ps,add,port,id,aid,net,type,host,path,tls})
+vmess_link(){
+  json=$(printf '{"v":"2","ps":"%s-vmess-ws","add":"%s","port":"%s","id":"%s","aid":"0","net":"ws","type":"none","host":"","path":"%s","tls":""}' \
+    "$NODE" "$host" "$VMESS_WS_PORT" "$VMESS_WS_UUID" "$VMESS_WS_PATH")
+  printf 'vmess://%s\n' "$(printf '%s' "$json" | base64 | tr -d '\n')"
+}
+
 manual_one(){
-  load
   host=${SERVER:-YOUR_SERVER_IP}
   case "$1" in
     anytls) [ "$ANYTLS" = 1 ] || return 0; printf 'AnyTLS 手填参数\n地址: %s\n端口: %s\n密码: %s\nSNI: %s\n' "$host" "$ANYTLS_PORT" "$ANYTLS_PASSWORD" "$DOMAIN" ;;
@@ -510,30 +700,34 @@ manual_one(){
     vmess_ws) [ "$VMESS_WS" = 1 ] || return 0; printf 'VMess+WS 手填参数\n地址: %s\n端口: %s\nUUID: %s\nalterId: 0\n传输: ws\n路径: %s\nTLS: false\n' "$host" "$VMESS_WS_PORT" "$VMESS_WS_UUID" "$VMESS_WS_PATH" ;;
     reality) [ "$REALITY" = 1 ] || return 0; printf 'Reality 手填参数\n地址: %s\n端口: %s\nUUID: %s\nSNI: %s\nPublicKey: %s\nShortID: %s\nFlow: xtls-rprx-vision\n' "$host" "$REALITY_PORT" "$REALITY_UUID" "$REALITY_SNI" "$(cat "$REALITY_DIR/public.key")" "$REALITY_SHORT_ID" ;;
   esac
+  return 0
 }
 show_one_link(){
   load
   host=${SERVER:-YOUR_SERVER_IP}
   printf '\n节点链接:\n'
   case "$1" in
-    anytls) [ "$ANYTLS" = 1 ] && { printf 'anytls://%s:%s@%s:%s/?sni=%s#%s-anytls\n' "$ANYTLS_NAME" "$ANYTLS_PASSWORD" "$host" "$ANYTLS_PORT" "$DOMAIN" "$NODE"; manual_one anytls; } ;;
-    tuic) [ "$TUIC" = 1 ] && { printf 'tuic://%s:%s@%s:%s?sni=%s&congestion_control=bbr#%s-tuic\n' "$TUIC_UUID" "$TUIC_PASSWORD" "$host" "$TUIC_PORT" "$DOMAIN" "$NODE"; manual_one tuic; } ;;
-    hy2) [ "$HY2" = 1 ] && { printf 'hysteria2://%s@%s:%s/?sni=%s#%s-hy2\n' "$HY2_PASSWORD" "$host" "$HY2_PORT" "$DOMAIN" "$NODE"; manual_one hy2; } ;;
-    vless_ws) [ "$VLESS_WS" = 1 ] && { printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#%s-vless-ws\n' "$VLESS_WS_UUID" "$host" "$VLESS_WS_PORT" "$(printf '%s' "$VLESS_WS_PATH" | sed 's#/#%2F#g')" "$NODE"; manual_one vless_ws; } ;;
-    vmess_ws) [ "$VMESS_WS" = 1 ] && { printf 'vmess://%s@%s:%s?type=ws&path=%s&security=none&alterId=0#%s-vmess-ws\n' "$VMESS_WS_UUID" "$host" "$VMESS_WS_PORT" "$(printf '%s' "$VMESS_WS_PATH" | sed 's#/#%2F#g')" "$NODE"; manual_one vmess_ws; } ;;
-    reality) [ "$REALITY" = 1 ] && [ -s "$REALITY_DIR/public.key" ] && { printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#%s-reality\n' "$REALITY_UUID" "$host" "$REALITY_PORT" "$REALITY_SNI" "$(cat "$REALITY_DIR/public.key")" "$REALITY_SHORT_ID" "$NODE"; manual_one reality; } ;;
+    anytls) [ "$ANYTLS" = 1 ] || return 0 ;;
+    tuic) [ "$TUIC" = 1 ] || return 0 ;;
+    hy2) [ "$HY2" = 1 ] || return 0 ;;
+    vless_ws) [ "$VLESS_WS" = 1 ] || return 0 ;;
+    vmess_ws) [ "$VMESS_WS" = 1 ] || return 0 ;;
+    reality) [ "$REALITY" = 1 ] || return 0 ;;
+    *) return 1 ;;
   esac
+  make_link "$1"
+  manual_one "$1"
 }
 links(){
   load
   host=${SERVER:-YOUR_SERVER_IP}
   printf '\n已启用节点链接:\n'
-  [ "$ANYTLS" = 1 ] && printf 'anytls://%s:%s@%s:%s/?sni=%s#%s-anytls\n' "$ANYTLS_NAME" "$ANYTLS_PASSWORD" "$host" "$ANYTLS_PORT" "$DOMAIN" "$NODE"
-  [ "$TUIC" = 1 ] && printf 'tuic://%s:%s@%s:%s?alpn=h3&congestion_control=bbr&congestion_controller=bbr&sni=%s&udp_relay_mode=native&version=5#TUIC%%20%s\n' "$TUIC_UUID" "$TUIC_PASSWORD" "$(fmt_host "$host")" "$TUIC_PORT" "$DOMAIN" "$NODE"
-  [ "$HY2" = 1 ] && printf 'hysteria2://%s@%s:%s/?obfs=salamander&obfs-password=%s&sni=%s#%s\n' "$HY2_PASSWORD" "$(fmt_host "$host")" "$HY2_PORT" "$HY2_PASSWORD" "$DOMAIN" "$NODE"
-  [ "$VLESS_WS" = 1 ] && printf 'vless://%s@%s:%s?encryption=none&security=none&type=ws&path=%s#%s-vless-ws\n' "$VLESS_WS_UUID" "$host" "$VLESS_WS_PORT" "$(printf '%s' "$VLESS_WS_PATH" | sed 's#/#%2F#g')" "$NODE"
-  [ "$VMESS_WS" = 1 ] && printf 'vmess://%s@%s:%s?type=ws&path=%s&security=none&alterId=0#%s-vmess-ws\n' "$VMESS_WS_UUID" "$host" "$VMESS_WS_PORT" "$(printf '%s' "$VMESS_WS_PATH" | sed 's#/#%2F#g')" "$NODE"
-  [ "$REALITY" = 1 ] && [ -s "$REALITY_DIR/public.key" ] && printf 'vless://%s@%s:%s?encryption=none&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp&flow=xtls-rprx-vision#%s-reality\n' "$REALITY_UUID" "$host" "$REALITY_PORT" "$REALITY_SNI" "$(cat "$REALITY_DIR/public.key")" "$REALITY_SHORT_ID" "$NODE"
+  [ "$ANYTLS" = 1 ] && make_link anytls
+  [ "$TUIC" = 1 ] && make_link tuic
+  [ "$HY2" = 1 ] && make_link hy2
+  [ "$VLESS_WS" = 1 ] && make_link vless_ws
+  [ "$VMESS_WS" = 1 ] && make_link vmess_ws
+  [ "$REALITY" = 1 ] && make_link reality
   if [ "$ANYTLS$TUIC$HY2$VLESS_WS$VMESS_WS$REALITY" = 000000 ]; then yellow '当前没有启用任何节点'; fi
   printf '\n手填参数:\n'
   [ "$ANYTLS" = 1 ] && manual_one anytls
@@ -542,6 +736,7 @@ links(){
   [ "$VLESS_WS" = 1 ] && manual_one vless_ws
   [ "$VMESS_WS" = 1 ] && manual_one vmess_ws
   [ "$REALITY" = 1 ] && manual_one reality
+  return 0
 }
 
 node_menu(){
@@ -564,23 +759,23 @@ node_menu(){
     printf '选择: '
     read_line c || return
     case "$c" in
-      1) set_common ;;
-      2) cfg_anytls ;;
-      3) cfg_tuic ;;
-      4) cfg_hy2 ;;
-      5) cfg_vless_ws ;;
-      6) cfg_vmess_ws ;;
-      7) cfg_reality ;;
-      8) disable_node ;;
-      9) links ;;
-      10) load; apply_config; links ;;
-      11) regen_random_current ;;
+      1) set_common || true ;;
+      2) cfg_anytls || true ;;
+      3) cfg_tuic || true ;;
+      4) cfg_hy2 || true ;;
+      5) cfg_vless_ws || true ;;
+      6) cfg_vmess_ws || true ;;
+      7) cfg_reality || true ;;
+      8) disable_node || true ;;
+      9) links || true ;;
+      10) load; apply_config || true; links || true ;;
+      11) regen_random_current || true ;;
       0) return ;;
       *) yellow '无效选项' ;;
     esac
   done
 }
-cert_menu(){ while :; do line; printf '证书管理\n1) 查看证书\n2) 自签证书\n3) 申请Cloudflare ACME证书\n4) 续期ACME证书\n5) 删除证书\n0) 返回\n选择: '; read_line c || return; case "$c" in 1) cert_info ;; 2) cert_self; save ;; 3) cert_acme ;; 4) [ -x "$ACME" ] && "$ACME" --cron --home /root/.acme.sh || yellow '尚未安装acme.sh' ;; 5) cert_delete ;; 0) return ;; esac; done; }
-menu(){ while :; do line; printf 'sing-box %s 一体化管理器\n' "$VERSION"; printf '1) 安装/更新依赖和sing-box\n2) 节点管理（单独配置）\n3) 证书管理\n4) 查看节点链接\n5) 重启服务\n6) 查看日志\n0) 退出\n选择: '; read_line c || exit; case "$c" in 1) packages; install_binary; ln -sf "$SCRIPT" "$PREFIX/singbox"; ln -sf "$SCRIPT" "$PREFIX/sb" ;; 2) node_menu ;; 3) cert_menu ;; 4) links ;; 5) load; service_restart ;; 6) tail -n 100 "$LOG" 2>/dev/null || true ;; 0) exit 0 ;; *) yellow '无效选项' ;; esac; done; }
-main(){ root_check; os_detect; load; case "${1:-}" in install) packages; install_binary; service_create ;; nodes|node) node_menu ;; anytls) cfg_anytls ;; tuic) cfg_tuic ;; hy2) cfg_hy2 ;; vless-ws|vless_ws) cfg_vless_ws ;; vmess-ws|vmess_ws|vmess) cfg_vmess_ws ;; reality) cfg_reality ;; cert) cert_menu ;; links) links ;; restart) service_restart ;; logs) tail -n 100 "$LOG" 2>/dev/null || true ;; status) status_nodes ;; apply) load; apply_config ;; regen|regen-random) regen_random_current ;; *) menu ;; esac; }
+cert_menu(){ while :; do line; printf '证书管理\n1) 查看证书\n2) 自签证书\n3) 申请Cloudflare ACME证书\n4) 续期ACME证书\n5) 删除证书\n0) 返回\n选择: '; read_line c || return; case "$c" in 1) cert_info || true ;; 2) cert_self || true; save ;; 3) cert_acme || true ;; 4) [ -x "$ACME" ] && "$ACME" --cron --home /root/.acme.sh || yellow '尚未安装 acme.sh 或续期失败' ;; 5) cert_delete || true ;; 0) return ;; esac; done; }
+menu(){ while :; do line; printf 'sing-box %s 一体化管理器\n' "$VERSION"; printf '1) 安装/更新依赖和sing-box\n2) 节点管理（单独配置）\n3) 证书管理\n4) 查看节点链接\n5) 重启服务\n6) 查看日志\n0) 退出\n选择: '; read_line c || exit; case "$c" in 1) packages && install_binary && { ln -sf "$SCRIPT" "$PREFIX/singbox"; ln -sf "$SCRIPT" "$PREFIX/sb"; } ;; 2) node_menu || true ;; 3) cert_menu || true ;; 4) links || true ;; 5) load; service_restart || true ;; 6) tail -n 100 "$LOG" 2>/dev/null || true ;; 0) exit 0 ;; *) yellow '无效选项' ;; esac; done; }
+main(){ root_check; os_detect; load; case "${1:-}" in install) packages; install_binary; service_create ;; nodes|node) node_menu ;; anytls) cfg_anytls ;; tuic) cfg_tuic ;; hy2) cfg_hy2 ;; vless-ws|vless_ws) cfg_vless_ws ;; vmess-ws|vmess_ws|vmess) cfg_vmess_ws ;; reality) cfg_reality ;; cert) cert_menu ;; links) links ;; restart) service_restart ;; logs) tail -n 100 "$LOG" 2>/dev/null || true ;; status) status_nodes ;; apply) load; apply_config ;; regen|regen-random) regen_random_current ;; *) menu || true ;; esac; }
 main "$@"
