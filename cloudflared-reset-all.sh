@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.1.1
+VERSION=1.1.2
 CLOUDFLARED_VERSION=2026.10.1
 CLOUDFLARED_SHA256_386=9f5794f4e0bf2a4be8b3a3b8cc97720f60b3686089e07cebfd90aa9826b31749
 CLOUDFLARED_SHA256_AMD64=3bfc539f45d2620c71debb7a86be0efa737ed5ccbad9eb85c787116900e5c586
@@ -14,54 +14,80 @@ CLOUDFLARED_SHA256_ARMHF=c047e24af9ed956b55d514e3a0e2d8020e9c6d0629c4731c8ec08bd
 CF_BIN=${CF_BIN:-/usr/local/bin/cloudflared}
 CF_DIR=${CF_DIR:-/root/.cloudflared}
 
-red(){ printf '\033[31m[错误]\033[0m %s\n' "$*"; }
-yellow(){ printf '\033[33m[警告]\033[0m %s\n' "$*"; }
-green(){ printf '\033[32m[成功]\033[0m %s\n' "$*"; }
-cyan(){ printf '\033[36m[信息]\033[0m %s\n' "$*"; }
+red() { printf '\033[31m[错误]\033[0m %s\n' "$*"; }
+yellow() { printf '\033[33m[警告]\033[0m %s\n' "$*"; }
+green() { printf '\033[32m[成功]\033[0m %s\n' "$*"; }
+cyan() { printf '\033[36m[信息]\033[0m %s\n' "$*"; }
 
-root_check(){
-  [ "$(id -u)" = 0 ] || { red '请使用 root 运行'; exit 1; }
+root_check() {
+  [ "$(id -u)" = 0 ] || {
+    red '请使用 root 运行'
+    exit 1
+  }
 }
 
-read_line(){
+read_line() {
   if [ -t 0 ] || [ -t 1 ]; then
     if IFS= read -r "$@" </dev/tty 2>/dev/null; then return 0; fi
   fi
   IFS= read -r "$@"
 }
 
-arch_info(){
+arch_info() {
   case "$(uname -m)" in
-    x86_64|amd64) CF_ASSET=amd64; CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_AMD64;;
-    i386|i686|386) CF_ASSET=386; CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_386;;
-    aarch64|arm64) CF_ASSET=arm64; CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARM64;;
-    armv7l|armv7) CF_ASSET=arm; CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARM;;
-    armhf) CF_ASSET=armhf; CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARMHF;;
-    *) red "不支持架构: $(uname -m)"; return 1;;
+    x86_64 | amd64)
+      CF_ASSET=amd64
+      CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_AMD64
+      ;;
+    i386 | i686 | 386)
+      CF_ASSET=386
+      CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_386
+      ;;
+    aarch64 | arm64)
+      CF_ASSET=arm64
+      CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARM64
+      ;;
+    armv7l | armv7)
+      CF_ASSET=arm
+      CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARM
+      ;;
+    armhf)
+      CF_ASSET=armhf
+      CF_EXPECTED_SHA=$CLOUDFLARED_SHA256_ARMHF
+      ;;
+    *)
+      red "不支持架构: $(uname -m)"
+      return 1
+      ;;
   esac
 }
 
-install_dependencies(){
+install_dependencies() {
   if [ -f /etc/alpine-release ]; then
     apk add --no-cache curl ca-certificates coreutils python3 >/dev/null || {
-      red 'Alpine 依赖安装失败'; return 1;
+      red 'Alpine 依赖安装失败'
+      return 1
     }
   elif [ -f /etc/debian_version ]; then
     apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates coreutils python3 >/dev/null || {
-      red 'Debian/Ubuntu 依赖安装失败'; return 1;
+      red 'Debian/Ubuntu 依赖安装失败'
+      return 1
     }
   else
     for dep in curl python3 sha256sum; do
-      command -v "$dep" >/dev/null 2>&1 || { red "缺少依赖: $dep"; return 1; }
+      command -v "$dep" >/dev/null 2>&1 || {
+        red "缺少依赖: $dep"
+        return 1
+      }
     done
   fi
 }
 
-binary_version(){
+binary_version() {
   "$CF_BIN" version 2>&1 | sed -n '1s/.*version[[:space:]]\+\([^[:space:]]*\).*/\1/p'
 }
 
-install_fixed_binary(){
+install_fixed_binary() {
   install_dependencies || return 1
   arch_info || return 1
   mkdir -p "$(dirname "$CF_BIN")"
@@ -92,7 +118,7 @@ install_fixed_binary(){
   green "cloudflared 已固定为 $CLOUDFLARED_VERSION"
 }
 
-ensure_fixed_binary(){
+ensure_fixed_binary() {
   arch_info || return 1
   if [ -x "$CF_BIN" ]; then
     actual_version=$(binary_version 2>/dev/null || true)
@@ -107,7 +133,7 @@ ensure_fixed_binary(){
   install_fixed_binary
 }
 
-cert_is_valid(){
+cert_is_valid() {
   [ -s "$CF_DIR/cert.pem" ] || return 1
   python3 - "$CF_DIR/cert.pem" <<'PY'
 import base64, json, sys
@@ -127,16 +153,18 @@ PY
 }
 
 # 仅恢复本次操作创建并校验过的快照，不扫描或删除历史备份。
-backup_cert(){
+backup_cert() {
   cert_backup=
   [ -e "$CF_DIR/cert.pem" ] || return 0
   [ -f "$CF_DIR/cert.pem" ] || return 1
   cert_backup=$(mktemp "$CF_DIR/cert.pem.bak.XXXXXX") || return 1
   if ! cp "$CF_DIR/cert.pem" "$cert_backup" || ! cmp -s "$CF_DIR/cert.pem" "$cert_backup"; then
-    rm -f "$cert_backup"; cert_backup=; return 1
+    rm -f "$cert_backup"
+    cert_backup=
+    return 1
   fi
 }
-restore_cert(){
+restore_cert() {
   if [ -z "$cert_backup" ]; then
     rm -f "$CF_DIR/cert.pem" || red '无法清理未完成的授权文件'
   elif mv -f "$cert_backup" "$CF_DIR/cert.pem"; then
@@ -147,12 +175,15 @@ restore_cert(){
   fi
 }
 
-confirm_reset(){
+confirm_reset() {
   yes=0
   for arg in "$@"; do
     case "$arg" in
-      --yes) yes=1;;
-      *) red "未知参数: $arg"; exit 2;;
+      --yes) yes=1 ;;
+      *)
+        red "未知参数: $arg"
+        exit 2
+        ;;
     esac
   done
   [ "$yes" = 1 ] && return 0
@@ -168,11 +199,17 @@ confirm_reset(){
   }
 }
 
-relogin_cloudflare(){
+relogin_cloudflare() {
   mkdir -p "$CF_DIR" || return 1
   chmod 700 "$CF_DIR" || return 1
-  backup_cert || { red '备份或校验失败，保留原证书并取消授权'; return 1; }
-  rm -f "$CF_DIR/cert.pem" || { red '无法移走旧证书'; return 1; }
+  backup_cert || {
+    red '备份或校验失败，保留原证书并取消授权'
+    return 1
+  }
+  rm -f "$CF_DIR/cert.pem" || {
+    red '无法移走旧证书'
+    return 1
+  }
   yellow '请在浏览器中完成 Cloudflare 授权'
   if ! "$CF_BIN" --no-autoupdate login || ! cert_is_valid || ! chmod 600 "$CF_DIR/cert.pem"; then
     red '授权未完成或新证书无效'
@@ -183,16 +220,23 @@ relogin_cloudflare(){
   green 'Cloudflare 重新授权成功'
 }
 
-main(){
+main() {
   root_check
   confirm_reset "$@"
   ensure_fixed_binary || exit 1
   if relogin_cloudflare; then
+    reset_event ok
     green "本机 Cloudflare 授权已重置，Tunnel 未被删除或停止（cloudflared=$CLOUDFLARED_VERSION）"
     green '现在可以运行 /usr/local/bin/cloudflared-manager.sh guided'
     exit 0
   fi
+  reset_event failed
   exit 1
+}
+reset_event() {
+  audit_dir=$CF_DIR/.manager-history
+  [ ! -L "$audit_dir" ] && mkdir -p "$audit_dir" && chmod 700 "$audit_dir" &&
+    [ ! -L "$audit_dir/operations.log" ] && printf '%s reset %s\n' "$(date -u +%Y%m%dT%H%M%SZ)" "$1" >>"$audit_dir/operations.log" || yellow '操作日志写入失败'
 }
 
 main "$@"

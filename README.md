@@ -205,12 +205,38 @@ Linux arm64 SHA-256: 2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a2380
  16) 删除当前 Tunnel
  17) 查看最近日志
  18) 查看命令帮助
+ 19) 维护：历史、预览、恢复、自检、操作日志
   0) 退出
 ```
 
 > 📌 菜单 16 删除 Tunnel 时会同时取消开机自启，并询问是否顺带删除指向该 Tunnel 的 CNAME；菜单操作失败只会提示，不会再退出整个脚本。
 
 ---
+
+## 🕘 历史配置、预览和诊断
+
+sing-box 管理器 2.0.0 主菜单选 **7**，Tunnel 管理器 1.3.0 选 **19**。两个脚本仍可独立使用。以下命令以 sing-box 为例，管理 Tunnel 时把脚本路径换成 `/usr/local/bin/cloudflared-manager.sh`。
+
+```sh
+M=/root/singbox-manager.sh
+sh "$M" doctor             # 本地依赖、文件、配置校验与服务状态；异常返回非零
+sh "$M" backup             # 手动保存当前配置和参数
+sh "$M" history            # 按 UTC 时间倒序列出快照 ID
+sh "$M" audit              # 最近 50 条操作记录（不是服务日志）
+```
+
+先用 `sh "$M" preview ID` 查看变更字段。确认无误后才执行 `sh "$M" restore ID --yes`，将 ID 替换为 history 中的完整值。没有 `--yes` 仅预览并返回 2。菜单恢复需输入 `RESTORE`。应用前也会自动打印差异摘要，不展示参数值。
+
+- **sing-box**：写入前保存已有的 config.json 和 params.env，恢复时校验配置并重启，失败走同一套回滚流程。证书和独立密钥文件不随快照恢复。
+- **Tunnel**：保存本机 YAML 和状态文件，不含凭据 JSON、证书、API 文件或云端资源。恢复需要原凭据和管理器模板校验通过，**不会更改 DNS 或重启**；核对后自行执行 `restart`。切换 Tunnel 前请先手动备份。
+- 默认目录分别为 `/etc/sing-box/.manager-history` 和 `/root/.cloudflared/.manager-history`。使用 SHA-256 校验成对文件，连续相同内容去重，最多保留 10 份。首次配置无旧文件时不生成快照。快照含敏感配置，仅供本机管理员使用，不要提交到仓库或公开分享。
+- `operations.log` 只记录 UTC 时间、操作名和结果（如 apply、restore、configure、restart、reset），不记录参数值或命令行。管理器写入前超过 128 KiB 时轮转一次。自检不会主动发起公网链路测试。
+
+### 开发与回归测试
+
+在仓库根目录运行 `python3 tools/sync.py --check`、`sh tests/regression.sh` 和 `sh tests/maintenance.sh`。测试使用临时目录与模拟服务，无需真实账号。公共维护逻辑以 singbox-manager.sh 为准，Cloudflare 公共版本、架构和证书处理以 cloudflared-manager.sh 为准。修改后运行 `python3 tools/sync.py`，提交同步后的独立脚本。
+
+GitHub Actions 在推送、PR 和手动触发时检查 ShellCheck 错误、shfmt 格式和代码同步，在 Alpine 3.23、Debian 12、Ubuntu 24.04 容器中执行两套用例。不对实际服务器执行部署。
 
 ## 🔧 常用命令
 
