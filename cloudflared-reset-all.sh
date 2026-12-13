@@ -3,7 +3,7 @@
 set -eu
 umask 077
 
-VERSION=1.1.0
+VERSION=1.1.1
 CLOUDFLARED_VERSION=2026.10.1
 CLOUDFLARED_SHA256_386=9f5794f4e0bf2a4be8b3a3b8cc97720f60b3686089e07cebfd90aa9826b31749
 CLOUDFLARED_SHA256_AMD64=3bfc539f45d2620c71debb7a86be0efa737ed5ccbad9eb85c787116900e5c586
@@ -126,17 +126,25 @@ sys.exit(0)
 PY
 }
 
+# 仅恢复本次操作创建并校验过的快照，不扫描或删除历史备份。
 backup_cert(){
-  [ -f "$CF_DIR/cert.pem" ] || return 0
-  backup="$CF_DIR/cert.pem.bak.$(date +%s).$$"
-  cp -p "$CF_DIR/cert.pem" "$backup" 2>/dev/null || true
+  cert_backup=
+  [ -e "$CF_DIR/cert.pem" ] || return 0
+  [ -f "$CF_DIR/cert.pem" ] || return 1
+  cert_backup=$(mktemp "$CF_DIR/cert.pem.bak.XXXXXX") || return 1
+  if ! cp "$CF_DIR/cert.pem" "$cert_backup" || ! cmp -s "$CF_DIR/cert.pem" "$cert_backup"; then
+    rm -f "$cert_backup"; cert_backup=; return 1
+  fi
 }
-
-restore_latest_cert(){
-  old=$(find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -print 2>/dev/null | sort -r | head -n 1 || true)
-  [ -n "$old" ] || return 1
-  cp -p "$old" "$CF_DIR/cert.pem" 2>/dev/null || return 1
-  chmod 600 "$CF_DIR/cert.pem"
+restore_cert(){
+  if [ -z "$cert_backup" ]; then
+    rm -f "$CF_DIR/cert.pem" || red '无法清理未完成的授权文件'
+  elif mv -f "$cert_backup" "$CF_DIR/cert.pem"; then
+    green '已恢复原证书'
+  else
+    red "恢复失败，备份保留在 $cert_backup"
+    return 1
+  fi
 }
 
 confirm_reset(){
@@ -161,22 +169,17 @@ confirm_reset(){
 }
 
 relogin_cloudflare(){
-  mkdir -p "$CF_DIR"
-  chmod 700 "$CF_DIR"
-  backup_cert
-  rm -f "$CF_DIR/cert.pem"
-  yellow '旧 cert.pem 已备份，请在浏览器中完成 Cloudflare 授权'
-  if ! "$CF_BIN" --no-autoupdate login; then
-    red 'cloudflared login 失败或未完成'
-    restore_latest_cert && green '已恢复原证书' || true
+  mkdir -p "$CF_DIR" || return 1
+  chmod 700 "$CF_DIR" || return 1
+  backup_cert || { red '备份或校验失败，保留原证书并取消授权'; return 1; }
+  rm -f "$CF_DIR/cert.pem" || { red '无法移走旧证书'; return 1; }
+  yellow '请在浏览器中完成 Cloudflare 授权'
+  if ! "$CF_BIN" --no-autoupdate login || ! cert_is_valid || ! chmod 600 "$CF_DIR/cert.pem"; then
+    red '授权未完成或新证书无效'
+    restore_cert || return 1
     return 1
   fi
-  if ! cert_is_valid; then
-    red 'cloudflared login 未生成有效的 cert.pem'
-    restore_latest_cert && green '已恢复原证书' || true
-    return 1
-  fi
-  chmod 600 "$CF_DIR/cert.pem"
+  if [ -n "$cert_backup" ]; then cyan "原证书备份：$cert_backup"; fi
   green 'Cloudflare 重新授权成功'
 }
 

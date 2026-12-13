@@ -209,9 +209,9 @@ load(){
 }
 
 save(){
-  mkdir -p "$CFG_DIR"
-  tmp="$PARAMS.tmp.$$"
-  cat > "$tmp" <<EOF
+  mkdir -p "$CFG_DIR" || return 1
+  tmp="${1:-$PARAMS}.tmp.$$"
+  cat > "$tmp" <<EOF || return 1
 ANYTLS=$ANYTLS
 ANYTLS_PORT=$ANYTLS_PORT
 ANYTLS_NAME=$ANYTLS_NAME
@@ -241,8 +241,8 @@ DOMAIN=$DOMAIN
 NODE=$NODE
 CERT_MODE=$CERT_MODE
 EOF
-  chmod 600 "$tmp"
-  mv -f "$tmp" "$PARAMS"
+  chmod 600 "$tmp" || return 1
+  mv -f "$tmp" "${1:-$PARAMS}" || { rm -f "$tmp"; return 1; }
 }
 
 cert_self(){
@@ -443,39 +443,70 @@ service_alive(){
 # 停止服务并在全部节点关闭/删除时取消开机自启
 service_disable(){
   if [ "$INIT" = openrc ]; then
-    rc-service sing-box stop >/dev/null 2>&1 || true
-    rc-update del sing-box default >/dev/null 2>&1 || true
+    rc-service sing-box stop >/dev/null 2>&1 || return 1
+    rc-update del sing-box default >/dev/null 2>&1 || return 1
   else
-    systemctl disable sing-box >/dev/null 2>&1 || true
-    systemctl stop sing-box >/dev/null 2>&1 || true
+    systemctl disable sing-box >/dev/null 2>&1 || return 1
+    systemctl stop sing-box >/dev/null 2>&1 || return 1
   fi
   return 0
 }
 
-# 顺序：校验配置 → 落盘 → 重启 → 验证存活；重启失败则回滚到上一份可用配置。
+# 保留提交前快照，直到重启和存活检查均通过。
+snapshot_file(){
+  if [ -f "$1" ]; then
+    cp -p "$1" "$2" && cmp -s "$1" "$2"
+  else
+    [ ! -e "$1" ] && [ ! -L "$1" ]
+  fi
+}
+restore_file(){
+  if [ -f "$2" ]; then
+    cp -p "$2" "$2.restore" && mv -f "$2.restore" "$1"
+  else
+    rm -f "$1"
+  fi
+}
 apply_config(){
-  ensure_randoms
-  generate_config || return 1
-  service_create
-  cp -p "$CFG" "$CFG.prev.$$" 2>/dev/null || true
-  cp -p "$PARAMS" "$PARAMS.prev.$$" 2>/dev/null || true
-  save
-  if ! service_restart; then
-    if [ -f "$CFG.prev.$$" ]; then
-      mv -f "$CFG.prev.$$" "$CFG"
-      [ -f "$PARAMS.prev.$$" ] && mv -f "$PARAMS.prev.$$" "$PARAMS"
-      service_restart >/dev/null 2>&1 || true
-      red '新配置启动失败，已回滚到上一份配置和参数'
-    else
-      red '新配置启动失败'
+  ensure_randoms || return 1
+  mkdir -p "$CFG_DIR" || return 1
+  txn=$(mktemp -d "$CFG_DIR/.apply.XXXXXX") || return 1
+  if ! generate_config "$txn/new.json" || ! save "$txn/new.env"; then
+    rm -rf "$txn"; red '准备新配置失败'; return 1
+  fi
+  if ! snapshot_file "$CFG" "$txn/old.json" || ! snapshot_file "$PARAMS" "$txn/old.env"; then
+    red '备份失败，未替换配置'; rm -rf "$txn"; return 1
+  fi
+  was_running=0
+  if service_alive; then was_running=1; fi
+  if ! service_create; then
+    red '服务注册失败，未替换配置'; rm -rf "$txn"; return 1
+  fi
+  attempted=0
+  if mv -f "$txn/new.json" "$CFG" && mv -f "$txn/new.env" "$PARAMS"; then
+    attempted=1
+    if service_restart; then
+      rm -rf "$txn"; green '配置已应用'; return 0
     fi
-    return 1
   fi
-  rm -f "$CFG.prev.$$" "$PARAMS.prev.$$"
-  if ! service_alive; then
-    red 'sing-box 重启后未在运行，请查看日志: tail -n 50 '"$LOG"
-    return 1
+  failed=0
+  restore_file "$CFG" "$txn/old.json" || failed=1
+  restore_file "$PARAMS" "$txn/old.env" || failed=1
+  if [ "$attempted" = 1 ] && [ "$failed" = 0 ]; then
+    if [ "$was_running" = 1 ]; then
+      service_restart || failed=1
+    elif [ "$INIT" = openrc ]; then
+      rc-service sing-box stop >/dev/null 2>&1 || failed=1
+    else
+      systemctl stop sing-box || failed=1
+    fi
   fi
+  if [ "$failed" = 0 ]; then
+    rm -rf "$txn"; red '应用失败，已恢复原配置和参数'
+  else
+    red "应用失败，恢复未完成，请检查服务；备份保留在 $txn"
+  fi
+  return 1
 }
 
 status_nodes(){
@@ -498,7 +529,7 @@ set_common(){
   ask_set SERVER "服务器IP/域名 [$SERVER]: " "$SERVER"
   ask_set NODE "节点名称 [$NODE]: " "$NODE"
   ask_set DOMAIN "证书域名/SNI [$DOMAIN]: " "$DOMAIN"
-  save
+  save || return 1
   green '公共参数已保存'
 }
 
@@ -517,8 +548,8 @@ regen_random_current(){
   [ "$VLESS_WS" = 1 ] && VLESS_WS_UUID=$(uuid)
   [ "$VMESS_WS" = 1 ] && VMESS_WS_UUID=$(uuid)
   if [ "$REALITY" = 1 ]; then REALITY_UUID=$(uuid); REALITY_SHORT_ID=$(shortid); fi
-  reality_keys
-  apply_config
+  if [ "$REALITY" = 1 ]; then reality_keys || return 1; fi
+  apply_config || return 1
   green '已为当前启用协议重置随机参数'
   yellow '注意：客户端旧链接已失效，请使用下面新生成的链接'
   links
@@ -540,20 +571,19 @@ disable_node(){
     *) yellow '无效选项'; return ;;
   esac
   if [ "$ANYTLS$TUIC$HY2$VLESS_WS$VMESS_WS$REALITY" = 000000 ]; then
-    yellow '已关闭全部节点，停止服务'
-    save
-    service_disable
-    rm -f "$CFG"
+    service_disable || { red '停止服务或取消自启失败'; return 1; }
+    save || return 1
+    rm -f "$CFG" || return 1
     green '全部节点已关闭'
     return
   fi
-  apply_config
+  apply_config || return 1
   green '节点已关闭并应用'
 }
 
 generate_config(){
-  TMP="$CFG.tmp.$$"
-  mkdir -p "$CFG_DIR" "$LOG_DIR"
+  TMP=$1
+  mkdir -p "$CFG_DIR" "$LOG_DIR" || return 1
   [ "$ANYTLS$TUIC$HY2$VLESS_WS$VMESS_WS$REALITY" != 000000 ] || { red '没有启用节点'; return 1; }
   ws_listen=127.0.0.1
   [ "$WS_LOCAL_ONLY" = 0 ] && ws_listen=::
@@ -564,7 +594,7 @@ generate_config(){
   VLESS_WS="$VLESS_WS" VLESS_WS_PORT="$VLESS_WS_PORT" VLESS_WS_UUID="$VLESS_WS_UUID" VLESS_WS_PATH="$VLESS_WS_PATH" \
   VMESS_WS="$VMESS_WS" VMESS_WS_PORT="$VMESS_WS_PORT" VMESS_WS_UUID="$VMESS_WS_UUID" VMESS_WS_PATH="$VMESS_WS_PATH" \
   REALITY="$REALITY" REALITY_PORT="$REALITY_PORT" REALITY_UUID="$REALITY_UUID" REALITY_SNI="$REALITY_SNI" REALITY_SHORT_ID="$REALITY_SHORT_ID" \
-  python3 - "$TMP" <<'PY'
+  python3 - "$TMP" <<'PY' || return 1
 import json, os, pathlib, sys
 out = pathlib.Path(sys.argv[1])
 def env(name):
@@ -625,16 +655,14 @@ PY
     red '配置校验失败，未应用（原配置保持不变）'
     return 1
   fi
-  mv "$TMP" "$CFG"
-  chmod 600 "$CFG"
-  green '配置校验通过并已应用'
+  chmod 600 "$TMP" || return 1
 }
 
 service_create(){
   if [ "$INIT" = openrc ]; then
-    mkdir -p "$LOG_DIR"
-    chmod 755 "$LOG_DIR"
-    cat > "$SERVICE_FILE" <<EOF
+    mkdir -p "$LOG_DIR" || return 1
+    chmod 755 "$LOG_DIR" || return 1
+    cat > "$SERVICE_FILE" <<EOF || return 1
 #!/sbin/openrc-run
 name="sing-box"
 description="sing-box server"
@@ -650,10 +678,10 @@ respawn_max=0
 start_pre(){ $BIN check -c $CFG; }
 depend(){ need net; after firewall; }
 EOF
-    chmod 755 "$SERVICE_FILE"
-    rc-update add sing-box default >/dev/null 2>&1 || true
+    chmod 755 "$SERVICE_FILE" || return 1
+    rc-update add sing-box default >/dev/null 2>&1 || return 1
   else
-    cat > /etc/systemd/system/sing-box.service <<EOF
+    cat > /etc/systemd/system/sing-box.service <<EOF || return 1
 [Unit]
 Description=sing-box
 After=network-online.target
@@ -664,11 +692,21 @@ Restart=always
 [Install]
 WantedBy=multi-user.target
 EOF
-    systemctl daemon-reload
-    systemctl enable sing-box >/dev/null 2>&1 || true
+    systemctl daemon-reload || return 1
+    systemctl enable sing-box >/dev/null 2>&1 || return 1
   fi
 }
-service_restart(){ if [ ! -f "$CFG" ]; then yellow '配置不存在'; return 1; fi; if [ "$INIT" = openrc ]; then rc-service sing-box restart >/dev/null 2>&1 || rc-service sing-box start; else systemctl restart sing-box; fi; green 'sing-box 已重启'; }
+service_restart(){
+  [ -f "$CFG" ] || { red '配置不存在'; return 1; }
+  if [ "$INIT" = openrc ]; then
+    rc-service sing-box restart || { red 'OpenRC 重启失败'; return 1; }
+  else
+    systemctl restart sing-box || { red 'systemd 重启失败'; return 1; }
+  fi
+  sleep 1
+  service_alive || { red "服务未运行，请检查 $LOG"; return 1; }
+  green 'sing-box 已重启并通过存活检查'
+}
 
 # 统一的链接生成：$1 为协议名，向 stdout 打印该协议的分享链接（未启用则不输出）
 make_link(){
@@ -768,14 +806,14 @@ node_menu(){
       7) cfg_reality || true ;;
       8) disable_node || true ;;
       9) links || true ;;
-      10) load; apply_config || true; links || true ;;
+      10) load; if apply_config; then links || true; fi ;;
       11) regen_random_current || true ;;
       0) return ;;
       *) yellow '无效选项' ;;
     esac
   done
 }
-cert_menu(){ while :; do line; printf '证书管理\n1) 查看证书\n2) 自签证书\n3) 申请Cloudflare ACME证书\n4) 续期ACME证书\n5) 删除证书\n0) 返回\n选择: '; read_line c || return; case "$c" in 1) cert_info || true ;; 2) cert_self || true; save ;; 3) cert_acme || true ;; 4) [ -x "$ACME" ] && "$ACME" --cron --home /root/.acme.sh || yellow '尚未安装 acme.sh 或续期失败' ;; 5) cert_delete || true ;; 0) return ;; esac; done; }
+cert_menu(){ while :; do line; printf '证书管理\n1) 查看证书\n2) 自签证书\n3) 申请Cloudflare ACME证书\n4) 续期ACME证书\n5) 删除证书\n0) 返回\n选择: '; read_line c || return; case "$c" in 1) cert_info || true ;; 2) if cert_self; then save || red '参数保存失败'; fi ;; 3) cert_acme || true ;; 4) [ -x "$ACME" ] && "$ACME" --cron --home /root/.acme.sh || yellow '尚未安装 acme.sh 或续期失败' ;; 5) cert_delete || true ;; 0) return ;; esac; done; }
 menu(){ while :; do line; printf 'sing-box %s 一体化管理器\n' "$VERSION"; printf '1) 安装/更新依赖和sing-box\n2) 节点管理（单独配置）\n3) 证书管理\n4) 查看节点链接\n5) 重启服务\n6) 查看日志\n0) 退出\n选择: '; read_line c || exit; case "$c" in 1) packages && install_binary && { ln -sf "$SCRIPT" "$PREFIX/singbox"; ln -sf "$SCRIPT" "$PREFIX/sb"; } ;; 2) node_menu || true ;; 3) cert_menu || true ;; 4) links || true ;; 5) load; service_restart || true ;; 6) tail -n 100 "$LOG" 2>/dev/null || true ;; 0) exit 0 ;; *) yellow '无效选项' ;; esac; done; }
 main(){ root_check; os_detect; load; case "${1:-}" in install) packages; install_binary; service_create ;; nodes|node) node_menu ;; anytls) cfg_anytls ;; tuic) cfg_tuic ;; hy2) cfg_hy2 ;; vless-ws|vless_ws) cfg_vless_ws ;; vmess-ws|vmess_ws|vmess) cfg_vmess_ws ;; reality) cfg_reality ;; cert) cert_menu ;; links) links ;; restart) service_restart ;; logs) tail -n 100 "$LOG" 2>/dev/null || true ;; status) status_nodes ;; apply) load; apply_config ;; regen|regen-random) regen_random_current ;; *) menu || true ;; esac; }
 main "$@"

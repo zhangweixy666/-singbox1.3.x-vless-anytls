@@ -4,7 +4,7 @@
 set -eu
 umask 077
 
-VERSION=1.2.0
+VERSION=1.2.1
 CLOUDFLARED_VERSION=2026.10.1
 CLOUDFLARED_SHA256_386=9f5794f4e0bf2a4be8b3a3b8cc97720f60b3686089e07cebfd90aa9826b31749
 CLOUDFLARED_SHA256_AMD64=3bfc539f45d2620c71debb7a86be0efa737ed5ccbad9eb85c787116900e5c586
@@ -97,9 +97,9 @@ load_env(){
 }
 
 save_env(){
-  mkdir -p "$(dirname "$CF_ENV")"
+  mkdir -p "$(dirname "$CF_ENV")" || return 1
   tmp="$CF_ENV.tmp.$$"
-  cat > "$tmp" <<EOF
+  cat > "$tmp" <<EOF || return 1
 CF_TUNNEL_ID=$CF_TUNNEL_ID
 CF_TUNNEL_NAME=$CF_TUNNEL_NAME
 CF_CREDENTIALS=$CF_CREDENTIALS
@@ -110,7 +110,7 @@ CF_SERVICE_PATH=$CF_SERVICE_PATH
 CF_PROTOCOL=$CF_PROTOCOL
 CF_ENABLED=$CF_ENABLED
 EOF
-  chmod 600 "$tmp"
+  chmod 600 "$tmp" || return 1
   mv -f "$tmp" "$CF_ENV"
 }
 
@@ -301,47 +301,44 @@ sys.exit(0)
 PY
 }
 
+# 仅恢复本次操作创建并校验过的快照，不扫描或删除历史备份。
 backup_cert(){
-  [ -f "$CF_DIR/cert.pem" ] || return 0
-  backup="$CF_DIR/cert.pem.bak.$(date +%s).$$"
-  cp -p "$CF_DIR/cert.pem" "$backup" 2>/dev/null || true
+  cert_backup=
+  [ -e "$CF_DIR/cert.pem" ] || return 0
+  [ -f "$CF_DIR/cert.pem" ] || return 1
+  cert_backup=$(mktemp "$CF_DIR/cert.pem.bak.XXXXXX") || return 1
+  if ! cp "$CF_DIR/cert.pem" "$cert_backup" || ! cmp -s "$CF_DIR/cert.pem" "$cert_backup"; then
+    rm -f "$cert_backup"; cert_backup=; return 1
+  fi
 }
-
-restore_latest_cert(){
-  old=$(find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -print 2>/dev/null | sort -r | head -n 1 || true)
-  [ -n "$old" ] || return 1
-  cp -p "$old" "$CF_DIR/cert.pem" 2>/dev/null || return 1
-  chmod 600 "$CF_DIR/cert.pem"
-  find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -delete 2>/dev/null || true
-  return 0
+restore_cert(){
+  if [ -z "$cert_backup" ]; then
+    rm -f "$CF_DIR/cert.pem" || red '无法清理未完成的授权文件'
+  elif mv -f "$cert_backup" "$CF_DIR/cert.pem"; then
+    green '已恢复原证书'
+  else
+    red "恢复失败，备份保留在 $cert_backup"
+    return 1
+  fi
 }
 
 login_cf(){
   require_bin || return 1
-  mkdir -p "$CF_DIR"
-  chmod 700 "$CF_DIR"
+  mkdir -p "$CF_DIR" || return 1
+  chmod 700 "$CF_DIR" || return 1
   if cert_is_valid; then
     green '已存在有效的 Cloudflare 授权证书，跳过重新登录'
     return 0
   fi
-  if [ -f "$CF_DIR/cert.pem" ]; then
-    yellow '现有 cert.pem 无法验证，将先备份后重新授权'
-    backup_cert
-  fi
-  rm -f "$CF_DIR/cert.pem"
+  backup_cert || { red '备份或校验失败，保留原证书并取消授权'; return 1; }
+  rm -f "$CF_DIR/cert.pem" || { red '无法移走旧证书'; return 1; }
   yellow '请在浏览器中完成 Cloudflare 授权'
-  if ! "$CF_BIN" --no-autoupdate login; then
-    red 'cloudflared login 失败或未完成'
-    restore_latest_cert && green '已恢复原证书' || true
+  if ! "$CF_BIN" --no-autoupdate login || ! cert_is_valid || ! chmod 600 "$CF_DIR/cert.pem"; then
+    red '授权未完成或新证书无效'
+    restore_cert || return 1
     return 1
   fi
-  if ! cert_is_valid; then
-    red 'cloudflared login 未生成有效的 cert.pem'
-    restore_latest_cert && green '已恢复原证书' || true
-    return 1
-  fi
-  chmod 600 "$CF_DIR/cert.pem"
-  find "$CF_DIR" -maxdepth 1 -type f -name 'cert.pem.bak.*' -delete 2>/dev/null || true
+  if [ -n "$cert_backup" ]; then rm -f "$cert_backup" || yellow "请手动清理 $cert_backup"; fi
   green 'Cloudflare 授权成功'
 }
 
@@ -456,11 +453,13 @@ config_matches_state(){
   valid_id "$CF_TUNNEL_ID" || return 1
   [ -f "$CF_CONFIG" ] || return 1
   case "$CF_CREDENTIALS" in "$CF_DIR"/*.json) ;; *) return 1;; esac
-  cfg_tunnel=$(sed -n 's/^tunnel:[[:space:]]*//p' "$CF_CONFIG" | head -n 1)
-  cfg_credentials=$(sed -n 's/^credentials-file:[[:space:]]*//p' "$CF_CONFIG" | head -n 1)
-  [ "$cfg_tunnel" = "$CF_TUNNEL_ID" ] || return 1
-  [ "$cfg_credentials" = "$CF_CREDENTIALS" ] || return 1
-  credential_matches_tunnel
+  valid_dns_name "$CF_ZONE" && valid_dns_name "$CF_HOSTNAME" || return 1
+  host_in_zone "$CF_HOSTNAME" "$CF_ZONE" || return 1
+  valid_port "$CF_SERVICE_PORT" && valid_path "$CF_SERVICE_PATH" || return 1
+  case "$CF_PROTOCOL" in auto|quic|http2) ;; *) return 1;; esac
+  credential_matches_tunnel || return 1
+  # 仅接受本管理器生成的完整模板；WS 路径属于探测参数，不写进 YAML。
+  render_config | cmp -s - "$CF_CONFIG"
 }
 
 state_ready(){
@@ -468,9 +467,8 @@ state_ready(){
   [ "$CF_ENABLED" = 1 ] || return 1
 }
 
-write_config(){
-  path=$1
-  cat > "$path" <<EOF
+render_config(){
+  cat <<EOF
 tunnel: $CF_TUNNEL_ID
 credentials-file: $CF_CREDENTIALS
 protocol: $CF_PROTOCOL
@@ -479,7 +477,10 @@ ingress:
     service: http://127.0.0.1:$CF_SERVICE_PORT
   - service: http_status:404
 EOF
-  chmod 600 "$path"
+}
+
+write_config(){
+  render_config > "$1" && chmod 600 "$1"
 }
 
 configure_ingress(){
@@ -506,10 +507,10 @@ configure_ingress(){
   ask CF_PROTOCOL 'Tunnel 协议 auto/quic/http2 [auto]: ' "$CF_PROTOCOL"
   case "$CF_PROTOCOL" in auto|quic|http2) ;; *) red '协议无效'; return 1;; esac
 
-  mkdir -p "$CF_DIR"
+  mkdir -p "$CF_DIR" || return 1
   tmp="$CF_CONFIG.tmp.$$"
   backup="$CF_CONFIG.rollback.$$"
-  write_config "$tmp"
+  write_config "$tmp" || { rm -f "$tmp"; red '生成 Ingress 失败'; return 1; }
   if ! "$CF_BIN" --no-autoupdate --config "$tmp" tunnel ingress validate; then
     rm -f "$tmp"
     red 'Ingress 校验失败，原配置保持不变'
@@ -517,13 +518,19 @@ configure_ingress(){
   fi
   had_old=0
   if [ -f "$CF_CONFIG" ]; then
-    cp -p "$CF_CONFIG" "$backup"
+    if ! cp -p "$CF_CONFIG" "$backup" || ! cmp -s "$CF_CONFIG" "$backup"; then
+      rm -f "$tmp" "$backup"; red 'Ingress 备份失败，未替换'; return 1
+    fi
     had_old=1
   fi
-  mv -f "$tmp" "$CF_CONFIG"
+  mv -f "$tmp" "$CF_CONFIG" || { rm -f "$tmp"; red '替换 Ingress 失败'; return 1; }
   CF_ENABLED=1
   if ! save_env; then
-    if [ "$had_old" = 1 ]; then mv -f "$backup" "$CF_CONFIG"; else rm -f "$CF_CONFIG"; fi
+    if [ "$had_old" = 1 ]; then
+      mv -f "$backup" "$CF_CONFIG" || { red "恢复失败，备份在 $backup"; return 1; }
+    else
+      rm -f "$CF_CONFIG" || { red '移除新配置失败'; return 1; }
+    fi
     red '状态文件保存失败，已回滚 Ingress 配置'
     return 1
   fi
@@ -1088,7 +1095,7 @@ interactive_menu(){
       16) delete_tunnel || true;;
       17) [ -f "$CF_LOG" ] && tail -n 100 "$CF_LOG" || yellow '日志文件不存在';;
       18) commands;;
-      0|q|Q) printf '%s\n' '���退出 Cloudflare Tunnel 管理菜单'; return 0;;
+      0|q|Q) printf '%s\n' '已退出 Cloudflare Tunnel 管理菜单'; return 0;;
       *) red '无效选项，请输入 0-18'; continue;;
     esac
     printf '\n%s' '按 Enter 返回菜单，Ctrl-D 退出: '
