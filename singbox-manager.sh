@@ -2,7 +2,7 @@
 set -eu
 umask 077
 
-VERSION="1.13.14"
+VERSION="1.14.10"
 PREFIX=/usr/local/bin
 BIN="$PREFIX/sing-box"
 SCRIPT="$PREFIX/singbox-manager.sh"
@@ -28,13 +28,13 @@ ACME_SHA256=1b674f31aab8844e0ed770d4a5907a777d259f58b476c5f9334cc846832081e7
 # 下载超时（秒）
 DL_CONNECT_TIMEOUT=10
 DL_MAX_TIME=300
-# SagerNet/sing-box v1.13.14 官方 release 资产的 SHA-256
-SB_SHA256_amd64_glibc=aae9172317c61760aae3dafcde889b2e51b7ea590c40d2b3c7ccdeae14b361b6
-SB_SHA256_amd64_musl=d5b46de6498427bccfeb87dbafcde4dbefdfe35680020d07d286ad915f0bfb34
-SB_SHA256_arm64_glibc=08d37b2bf12145ec44307333490cecca4c917df054cd8e27a210f8d9cdbe0fd9
-SB_SHA256_arm64_musl=edec18488af35a93cf8b362063146fdd7b557ef9862710ee77a1f4adb5c70118
-SB_SHA256_armv7_glibc=1d2338a20fcc92a0df0e68787f143e30ca767496eafc19b808ffcf68f3e40e58
-SB_SHA256_armv7_musl=4d0f9fefd95734c1e9208382a3476c67b54438435e9693bf78b627a69b0ded29
+# SagerNet/sing-box v1.14.10 官方 release 资产的 SHA-256
+SB_SHA256_amd64_glibc=d3d8e6ae8dc5051e69266dbd07e8109e14ef9b612ae73542dfbfe10d65577e91
+SB_SHA256_amd64_musl=24a403542634e41096e485a3ecf771a536a809450d31fe1794d41eba38ea4182
+SB_SHA256_arm64_glibc=2a169072eb9a7e20f160ca6bc2d41f0ccb9aa5a3430bf2bc1abd8933921f5ab2
+SB_SHA256_arm64_musl=a7d6e6d3a77e572735994a3dda96a48f60b454463d2b03a6fa65bf783e3726a1
+SB_SHA256_armv7_glibc=3f27284bebf588d4bac7c99935fe907d25fdc4b3feb3053b7fe6e5dd0e712dce
+SB_SHA256_armv7_musl=a04db1c769cb57dbde918aa4718ef251ea6bc54870f8f2bb7e8f4b467ff0f7a0
 
 read_line() {
   if [ -t 0 ] || [ -t 1 ]; then
@@ -94,37 +94,222 @@ packages() {
     DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates tar gzip openssl socat iproute2 procps python3
   fi
 }
-install_binary() {
-  install -m 755 "$0" "$SCRIPT" 2>/dev/null || true
+# Keep downloads, backups and replacements on the same filesystem. No config generation here.
+install_binary() (
   arch_detect
-  if [ "$MUSL" = 1 ]; then suffix=-musl; else suffix=-glibc; fi
-  url="https://github.com/SagerNet/sing-box/releases/download/v$VERSION/sing-box-$VERSION-linux-$ARCH$suffix.tar.gz"
-  tmp=$(mktemp -d)
-  trap 'rm -rf "$tmp"' EXIT INT TERM
-  if ! curl -fL --connect-timeout "$DL_CONNECT_TIMEOUT" --max-time "$DL_MAX_TIME" "$url" -o "$tmp/sb.tgz"; then
-    red "sing-box 下载失败: $url"
-    exit 1
-  fi
-  actual=$(sha256sum "$tmp/sb.tgz" | awk '{print $1}')
-  if [ "$actual" != "$SB_SHA256" ]; then
-    red "sing-box SHA-256 校验失败: 期望 $SB_SHA256，实际 $actual"
-    exit 1
-  fi
-  tar -xzf "$tmp/sb.tgz" -C "$tmp"
-  file=$(find "$tmp" -type f -name sing-box | head -n1)
-  [ -n "$file" ] || {
-    red '未找到 sing-box 二进制'
-    exit 1
-  }
-  install -m 755 "$file" "$BIN"
-  green "sing-box $VERSION 已安装（SHA-256 校验通过）"
-  # 注意：不要对 sing-box 目录创建软链，保持二进制为可执行文件
-  ln -sf "$SCRIPT" "$PREFIX/singbox"
-  ln -sf "$SCRIPT" "$PREFIX/sb"
-  trap - EXIT INT TERM
-  rm -rf "$tmp"
-  "$BIN" version
-}
+  url="https://github.com/SagerNet/sing-box/releases/download/v$VERSION/sing-box-$VERSION-linux-$ARCH-$LIBC.tar.gz"
+  python3 - "$PREFIX" "$BIN" "$SCRIPT" "$0" "$VERSION" "$SB_SHA256" "$url" "$CFG" "$INIT" "$SERVICE" "$DL_CONNECT_TIMEOUT" "$DL_MAX_TIME" <<'PY'
+# BEGIN core transaction
+import fcntl, hashlib, os, shutil, signal, subprocess, sys, tarfile, tempfile, time
+from pathlib import Path
+
+
+def run(*args, timeout=30):
+    return subprocess.run(args, check=True, timeout=timeout, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, text=True).stdout.strip()
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def fetch(work, url, expected, connect, limit):
+    archive = work / 'release.tar.gz'
+    run('curl', '-fsSL', '--connect-timeout', connect, '--max-time', limit,
+        '-o', archive, url, timeout=int(limit) + 10)
+    if digest(archive) != expected:
+        raise ValueError('安装包 SHA-256 不匹配')
+    target = work / 'candidate'
+    with tarfile.open(archive, 'r:gz') as tar:
+        member, = [f for f in tar if f.isfile() and Path(f.name).name == 'sing-box']
+        with tar.extractfile(member) as source, target.open('xb') as output:
+            shutil.copyfileobj(source, output, 1024 * 1024)
+    archive.unlink()
+    target.chmod(0o755)
+    return target
+
+
+def state(init, service):
+    if init == 'openrc':
+        if not (Path('/etc/init.d') / service).is_file():
+            return False
+        cmd = ['rc-service', service, 'status']
+    else:
+        cmd = ['systemctl', 'is-active', service]
+    p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       text=True, timeout=15, env=dict(os.environ, LC_ALL='C'))
+    if p.returncode == 0:
+        return True
+    if (init == 'openrc' and p.returncode == 3 and 'stopped' in p.stdout) or (
+            init != 'openrc' and p.stdout.strip() in ('inactive', 'failed', 'unknown')):
+        return False
+    raise RuntimeError('无法确认服务状态，请先检查服务')
+
+
+def running_binary(init, service, binary):
+    try:
+        if init == 'openrc':
+            pid = int(Path('/run', service + '.pid').read_text())
+        else:
+            pid = int(run('systemctl', 'show', '-p', 'MainPID', '--value', service))
+        if pid <= 1:
+            return False
+        proc = Path('/proc', str(pid))
+        if (proc / 'exe').samefile(binary):
+            return pid
+        if init == 'openrc':
+            children = proc / 'task' / str(pid) / 'children'
+            if children.exists():
+                ids = children.read_text().split()
+            else:
+                ids = []
+                for status in Path('/proc').glob('[0-9]*/status'):
+                    try:
+                        if ('PPid:\t' + str(pid)) in status.read_text().splitlines():
+                            ids.append(status.parent.name)
+                    except OSError:
+                        continue
+            for child in ids:
+                try:
+                    if Path('/proc', child, 'exe').samefile(binary):
+                        return int(child)
+                except OSError:
+                    continue
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return False
+
+
+def restart(init, service, binary):
+    if init == 'openrc':
+        run('rc-service', service, 'restart', timeout=90)
+    else:
+        run('systemctl', 'restart', service, timeout=120)
+    for _ in range(12):
+        pid = running_binary(init, service, binary)
+        if pid:
+            time.sleep(2)
+            if state(init, service) and pid == running_binary(init, service, binary):
+                return
+            break
+        time.sleep(0.25)
+    raise RuntimeError('未确认目标内核持续运行')
+
+
+def interrupted(signum, frame):
+    raise RuntimeError('收到中断信号')
+
+
+def upgrade(work, prefix, binary, manager, source, version, expected, url, cfg, init, service, connect, limit):
+    candidate = fetch(work, url, expected, connect, limit)
+    if run(candidate, 'version').splitlines()[0] != 'sing-box version ' + version:
+        raise ValueError('内核版本不符')
+    stage = work / 'manager'
+    shutil.copyfile(source, stage)
+    stage.chmod(0o755)
+    run('sh', '-n', stage)
+    for path in (binary, manager):
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('非普通文件，拒绝覆盖: ' + str(path))
+    active = state(init, service)
+    if active and not running_binary(init, service, binary):
+        raise RuntimeError('运行进程与受管内核不一致，未替换')
+    if cfg.is_file():
+        try:
+            run(candidate, 'check', '-c', cfg)
+        except subprocess.SubprocessError:
+            raise RuntimeError('新内核未通过现有配置检查，原文件不变') from None
+    elif active or cfg.is_symlink() or cfg.exists():
+        raise RuntimeError('配置缺失或路径异常')
+    changes = [(dest, src) for dest, src in ((binary, candidate), (manager, stage))
+               if not dest.exists() or not os.access(dest, os.X_OK) or digest(dest) != digest(src)]
+    aliases = [prefix / n for n in ('sb', 'singbox') if not os.path.lexists(prefix / n)]
+    replaced = []
+    created = []
+    backups = {}
+    old = prefix / '.sing-box-previous'
+    for dest, src in changes:
+        if dest.exists():
+            old.mkdir(mode=0o700, exist_ok=True)
+            if old.is_symlink() or old.stat().st_uid != os.geteuid() or old.stat().st_mode & 0o022:
+                raise RuntimeError('备份目录权限异常')
+            saved = old / dest.name
+            tmp = work / ('previous-' + dest.name)
+            shutil.copy2(dest, tmp)
+            if digest(tmp) != digest(dest):
+                raise RuntimeError('备份校验失败')
+            os.replace(tmp, saved)
+            backups[dest] = saved
+    if backups:
+        print('上一版文件已备份:', old, flush=True)
+    signals = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+    for sig in signals:
+        signal.signal(sig, interrupted)
+    try:
+        for dest, src in changes:
+            replaced.append(dest)
+            os.replace(src, dest)
+        for path in aliases:
+            path.symlink_to(manager)
+            created.append(path)
+        if binary in replaced and active:
+            restart(init, service, binary)
+    except BaseException as error:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_IGN)
+        failed = []
+        for path in reversed(created):
+            try:
+                path.unlink()
+            except OSError:
+                failed.append(path.name)
+        for dest in reversed(replaced):
+            try:
+                if dest in backups:
+                    tmp = work / ('restore-' + dest.name)
+                    os.link(backups[dest], tmp)
+                    os.replace(tmp, dest)
+                else:
+                    dest.unlink(missing_ok=True)
+            except OSError:
+                failed.append(dest.name)
+        if active and binary in replaced and binary.name not in failed:
+            try:
+                restart(init, service, binary)
+            except Exception:
+                failed.append('service')
+        if failed:
+            raise RuntimeError('回滚未完成: ' + ','.join(failed) + '，请检查 ' + str(old)) from error
+        raise RuntimeError('安装未完成，已回滚: ' + str(error)) from error
+    finally:
+        for sig in signals:
+            signal.signal(sig, signal.SIG_DFL)
+    print('sing-box', version, 'SHA-256 通过；', '运行中' if active else '未启动（保持原状态）',
+          '内核已更换' if binary in replaced else '内核相同，未重启')
+
+
+def main(args):
+    prefix, binary, manager, source, version, expected, url, cfg, *rest = args
+    prefix = Path(prefix)
+    with (prefix / '.sing-box-upgrade.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with tempfile.TemporaryDirectory(dir=prefix, prefix='.sing-box-new-') as work:
+            upgrade(Path(work), prefix, Path(binary), Path(manager), Path(source), version,
+                    expected, url, Path(cfg), *rest)
+
+
+if __name__ == '__main__':
+    try:
+        main(sys.argv[1:])
+    except Exception as exc:
+        sys.exit('安装/升级失败: ' + str(exc))
+# END core transaction
+PY
+)
 ensure_binary() { [ -x "$BIN" ] || install_binary; }
 
 uuid() {
@@ -1243,14 +1428,11 @@ cert_menu() { while :; do
 done }
 menu() { while :; do
   line
-  printf 'sing-box %s 一体化管理器 · 2.0.0\n' "$VERSION"
+  printf 'sing-box %s 一体化管理器 · 2.1.0\n' "$VERSION"
   printf '1) 安装/更新依赖和sing-box\n2) 节点管理（单独配置）\n3) 证书管理\n4) 查看节点链接\n5) 重启服务\n6) 查看日志\n7) 维护：历史、预览、恢复、自检、操作日志\n0) 退出\n选择: '
   read_line c || exit
   case "$c" in
-    1) packages && install_binary && {
-      ln -sf "$SCRIPT" "$PREFIX/singbox"
-      ln -sf "$SCRIPT" "$PREFIX/sb"
-    } ;;
+    1) packages && install_binary || red '安装/更新未完成' ;;
     2) node_menu || true ;;
     3) cert_menu || true ;;
     4) links || true ;;
@@ -1270,10 +1452,15 @@ main() {
   load
   case "${1:-}" in
     history | backup | preview | restore | doctor | audit) maintenance "$@" ;;
+    upgrade | update) install_binary ;;
     install)
       packages
-      install_binary
-      service_create
+      install_binary || return 1
+      if [ "$INIT" = openrc ]; then
+        [ -f "$SERVICE_FILE" ] || service_create
+      else
+        [ -f /etc/systemd/system/sing-box.service ] || service_create
+      fi
       ;;
     nodes | node) node_menu ;;
     anytls) cfg_anytls ;;

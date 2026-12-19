@@ -8,7 +8,7 @@
 
 <p>六种协议 · 自动证书 · Tunnel 全流程 · OpenRC / systemd 双兼容</p>
 
-[![sing-box](https://img.shields.io/badge/sing--box-1.13.14-2ea44f?style=for-the-badge)](https://github.com/SagerNet/sing-box)
+[![sing-box](https://img.shields.io/badge/sing--box-1.14.10-2ea44f?style=for-the-badge)](https://github.com/SagerNet/sing-box)
 [![cloudflared](https://img.shields.io/badge/cloudflared-2026.10.1-f38020?style=for-the-badge)](https://github.com/cloudflare/cloudflared)
 [![Platform](https://img.shields.io/badge/platform-Alpine%20%7C%20Debian%20%7C%20Ubuntu%20%7C%20LXC-0078d7?style=for-the-badge)](#-系统要求)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=for-the-badge)](LICENSE)
@@ -103,36 +103,48 @@ sh /root/singbox-manager.sh
 
 ## 🧰 sing-box 管理
 
+### 从 1.13.14 原地升级（无需重新配置节点）
+
+旧机器已经装好依赖时，用 **新版脚本**执行 `upgrade`（或 `update`）。旧脚本的菜单仍会下载旧内核。不要先覆盖已安装的管理器，不要用 `apply` 或重置节点代替升级。
+
+```sh
+(
+  set -eu
+  umask 077
+  new=$(mktemp /root/singbox-update.XXXXXX)
+  trap 'rm -f "$new"' EXIT
+  curl -fLsS https://raw.githubusercontent.com/zhangweixy666/-singbox1.3.x-vless-anytls/main/singbox-manager.sh -o "$new"
+  sh -n "$new"
+  sh "$new" upgrade
+  /usr/local/bin/sing-box version
+)
+```
+
+- **旧配置原样保留**：不重新生成 `config.json`、`params.env`、证书、Reality 密钥或分享参数，不改服务文件、自启和 Cloudflare。以后用 `sb` 或 `/usr/local/bin/singbox-manager.sh`，不要继续用旧的 `/root` 副本执行安装。请勿并发改配置或重启服务。
+- **切换前**：校验对应架构和 libc 的官方安装包 SHA-256、版本和现有配置。已运行的进程必须和受管路径匹配。检查失败不切换；自定义服务、容器或受限 `/proc` 环境请先人工核实。预留约 250 MiB 可用空间。
+- **切换时**：旧文件按文件名各保留最近一次被替换的版本，位于 `/usr/local/bin/.sing-box-previous/`，与配置快照分开。单文件原子替换；已运行且内核有变化才会重启，检查 OpenRC 或 systemd 对应进程。重启会短暂中断连接，建议维护窗口操作。原先停止的服务不会被启动；同一内核不重复重启。
+- **失败处理**：切换或验活失败自动恢复本次替换的文件，并尝试重新启动原先运行的服务。若提示“回滚未完成”，检查磁盘、服务日志与备份，不要反复覆盖。断电或强制杀进程不保证自动恢复。配置检查和进程验活不等同于客户端端到端测试。
+
 ### 打开完整菜单
 
 ```sh
-singbox-manager
+sb
 ```
 
-```text
-1) 设置服务器/节点名/域名
-2) 配置 AnyTLS
-3) 配置 TUIC
-4) 配置 Hysteria2
-5) 配置 VLESS + WebSocket
-6) 配置 VMess + WebSocket
-7) 配置 VLESS + Reality
-...
-11) 重置当前节点随机参数
-```
+主菜单 **1** 安装/更新依赖和内核，**2** 配置节点，**3** 证书管理，**4** 查看链接，**5** 重启，**6** 日志，**7** 维护。首次配置可使用 `sh /root/singbox-manager.sh install` 注册服务。
 
 ### 快捷配置单协议
 
 ```sh
-singbox-manager vless-ws
+sb vless-ws
 ```
 
 ### 检查与重启
 
 ```sh
 sing-box check -c /etc/sing-box/config.json   # 校验配置
-singbox-status                               # 服务状态
-singbox-restart                              # 重启
+sb status                                    # 节点状态
+sb restart                                   # 重启
 ```
 
 > 📌 填写节点地址时**必须用公网 IP 或域名**。`127.0.0.1` / `127.0.1.1` / `localhost` 只能本机访问，外部客户端连不上 —— 脚本会自动检测并避免生成回环地址链接。
@@ -215,7 +227,7 @@ Linux arm64 SHA-256: 2c65dfabf616c40efc7545d107d7a57ad5e21377e2964b7e88af19a2380
 
 ## 🕘 历史配置、预览和诊断
 
-sing-box 管理器 2.0.0 主菜单选 **7**，Tunnel 管理器 1.3.0 选 **19**。两个脚本仍可独立使用。以下命令以 sing-box 为例，管理 Tunnel 时把脚本路径换成 `/usr/local/bin/cloudflared-manager.sh`。
+sing-box 管理器 2.1.0 主菜单选 **7**，Tunnel 管理器 1.3.0 选 **19**。两个脚本仍可独立使用。以下命令以 sing-box 为例，管理 Tunnel 时把脚本路径换成 `/usr/local/bin/cloudflared-manager.sh`。
 
 ```sh
 M=/root/singbox-manager.sh
@@ -236,7 +248,7 @@ sh "$M" audit              # 最近 50 条操作记录（不是服务日志）
 
 在仓库根目录运行 `python3 tools/sync.py --check`、`sh tests/regression.sh` 和 `sh tests/maintenance.sh`。测试使用临时目录与模拟服务，无需真实账号。公共维护逻辑以 singbox-manager.sh 为准，Cloudflare 公共版本、架构和证书处理以 cloudflared-manager.sh 为准。修改后运行 `python3 tools/sync.py`，提交同步后的独立脚本。
 
-GitHub Actions 在推送、PR 和手动触发时检查 ShellCheck 错误、shfmt 格式和代码同步，在 Alpine 3.23、Debian 12、Ubuntu 24.04 容器中执行两套用例。不对实际服务器执行部署。
+GitHub Actions 在推送、PR 和手动触发时检查 ShellCheck 错误、shfmt 格式和代码同步，在 Alpine 3.23、Debian 12、Ubuntu 24.04 容器中执行两套原有用例和 `python3 tests/upgrade.py` 离线升级回归。另在 Ubuntu x86_64 上执行 `python3 tests/kernel.py`，校验官方包并调用真实内核检查 63 种非空组合及另一种 WS 监听模式。其他架构可传入已校验的本机内核路径。不会启动监听或部署到服务器。
 
 ## 🔧 常用命令
 

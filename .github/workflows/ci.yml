@@ -7,7 +7,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - run: python3 tools/sync.py --check
@@ -24,7 +24,7 @@ jobs:
       matrix:
         image: ['alpine:3.23', 'debian:bookworm-slim', 'ubuntu:24.04']
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
       - name: Test offline with native /bin/sh
@@ -40,4 +40,14 @@ jobs:
             fi
             sh tests/regression.sh
             sh tests/maintenance.sh
+            python3 tests/upgrade.py
           '
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Verify pinned Linux archive and check 64 generated configurations
+        run: python3 tests/kernel.py
